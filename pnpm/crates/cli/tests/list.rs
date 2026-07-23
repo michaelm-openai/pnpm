@@ -791,21 +791,27 @@ fn list_returns_correct_paths_with_global_virtual_store() {
     fs::write(workspace.join("pnpm-workspace.yaml"), yaml).expect("write workspace yaml");
     run_ok(&workspace, &["install"]);
 
-    let output = run_ok(&workspace, &["list", "--json", "--depth=Infinity"]);
-    let parsed: Vec<Value> = serde_json::from_str(&output).expect("parse list JSON");
-
-    let pkg_path = parsed[0]["dependencies"][PKG]["path"].as_str().expect("pkg path");
     let real = dunce::canonicalize(workspace.join("node_modules").join(PKG))
         .expect("resolve the symlink of the installed package");
-    assert_eq!(Path::new(pkg_path), real.as_path());
 
-    let sub_dep_path =
-        parsed[0]["dependencies"][PKG]["dependencies"][DEP]["path"].as_str().expect("subdep path");
-    assert!(Path::new(sub_dep_path).exists(), "subdep path should exist: {sub_dep_path}");
-    assert!(
-        Path::new(sub_dep_path).join("package.json").exists(),
-        "subdep package.json should exist: {sub_dep_path}",
-    );
+    for args in [
+        &["list", "--json", "--depth=Infinity"][..],
+        &["list", "--json", "--depth=Infinity", "--lockfile-only"][..],
+    ] {
+        let output = run_ok(&workspace, args);
+        let parsed: Vec<Value> = serde_json::from_str(&output).expect("parse list JSON");
+        let pkg_path = parsed[0]["dependencies"][PKG]["path"].as_str().expect("pkg path");
+        assert_eq!(Path::new(pkg_path), real.as_path());
+
+        let sub_dep_path = parsed[0]["dependencies"][PKG]["dependencies"][DEP]["path"]
+            .as_str()
+            .expect("subdep path");
+        assert!(Path::new(sub_dep_path).exists(), "subdep path should exist: {sub_dep_path}");
+        assert!(
+            Path::new(sub_dep_path).join("package.json").exists(),
+            "subdep package.json should exist: {sub_dep_path}",
+        );
+    }
 }
 
 /// Port of upstream's `--only-projects shows only projects`

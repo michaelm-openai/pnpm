@@ -38,11 +38,18 @@ pub(crate) struct LoadedState {
     pub check_wanted_lockfile_only: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InstalledMetadata {
+    Read,
+    Ignore,
+}
+
 impl LoadedState {
     pub(crate) fn load(
         lockfile_dir: &Path,
         modules_dir_opt: Option<&Path>,
         check_wanted_lockfile_only: bool,
+        installed_metadata: InstalledMetadata,
     ) -> miette::Result<LoadedState> {
         let modules_dir_raw = match modules_dir_opt {
             Some(dir) if dir.is_absolute() => dir.to_path_buf(),
@@ -50,13 +57,19 @@ impl LoadedState {
             None => lockfile_dir.join("node_modules"),
         };
         let modules_dir = realpath_missing(&modules_dir_raw);
-        let modules = read_modules_manifest::<Host>(&modules_dir)
-            .into_diagnostic()
-            .wrap_err("read the modules manifest")?;
-        let current_lockfile =
-            Lockfile::load_current_from_virtual_store_dir(&modules_dir.join(".pnpm"))
-                .into_diagnostic()
-                .wrap_err("load the current lockfile")?;
+        let (modules, current_lockfile) = match installed_metadata {
+            InstalledMetadata::Ignore => (None, None),
+            InstalledMetadata::Read => {
+                let modules = read_modules_manifest::<Host>(&modules_dir)
+                    .into_diagnostic()
+                    .wrap_err("read the modules manifest")?;
+                let current_lockfile =
+                    Lockfile::load_current_from_virtual_store_dir(&modules_dir.join(".pnpm"))
+                        .into_diagnostic()
+                        .wrap_err("load the current lockfile")?;
+                (modules, current_lockfile)
+            }
+        };
         let wanted_lockfile = Lockfile::load_wanted_from_dir(lockfile_dir)
             .into_diagnostic()
             .wrap_err("load the wanted lockfile")?;
@@ -83,6 +96,7 @@ impl LoadedState {
     pub(crate) fn env<'a>(
         &'a self,
         lockfile_dir: &Path,
+        configured_virtual_store_dir: &Path,
         virtual_store_dir_max_length: usize,
     ) -> Option<PkgInfoEnv<'a>> {
         let lockfile = self.lockfile_to_use()?;
@@ -100,7 +114,10 @@ impl LoadedState {
                 let dir = PathBuf::from(&modules.virtual_store_dir);
                 if dir.is_absolute() { dir } else { self.modules_dir.join(dir) }
             }
-            _ => self.modules_dir.join(".pnpm"),
+            _ if configured_virtual_store_dir.is_absolute() => {
+                configured_virtual_store_dir.to_path_buf()
+            }
+            _ => lockfile_dir.join(configured_virtual_store_dir),
         };
         Some(PkgInfoEnv {
             lockfile_dir: lockfile_dir.to_path_buf(),

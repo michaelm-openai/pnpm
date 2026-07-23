@@ -10,7 +10,7 @@ import { BASE_RC_OPTION_KEYS, computeInclude, determineReportAs, resolveFinders,
 import { EXCLUDE_PEERS_HELP, type ListCommandOptions } from './list.js'
 
 export function rcOptionsTypes (): Record<string, unknown> {
-  return pick([...BASE_RC_OPTION_KEYS, 'depth'], allTypes)
+  return pick([...BASE_RC_OPTION_KEYS, 'depth', 'lockfile-only'], allTypes)
 }
 
 export const cliOptionsTypes = (): Record<string, unknown> => ({
@@ -39,6 +39,10 @@ For example: pnpm why babel-* eslint-*`,
           {
             description: 'Max display depth of the reverse dependency tree',
             name: '--depth <number>',
+          },
+          {
+            description: 'Read dependency information from the lockfile without checking node_modules',
+            name: '--lockfile-only',
           },
           EXCLUDE_PEERS_HELP,
           OPTIONS.globalDir,
@@ -79,6 +83,8 @@ export async function handler (
     lockfileDir,
     reportAs,
     modulesDir: opts.modulesDir,
+    virtualStoreDir: opts.virtualStoreDir,
+    virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     checkWantedLockfileOnly: opts.lockfileOnly,
     finders,
   })

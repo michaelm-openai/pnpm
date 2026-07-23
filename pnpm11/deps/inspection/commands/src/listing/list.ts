@@ -90,6 +90,7 @@ export type ListCommandOptions = Pick<Config,
 | 'optional'
 | 'production'
 | 'modulesDir'
+| 'virtualStoreDir'
 | 'virtualStoreDirMaxLength'
 > & Pick<ConfigContext,
 | 'allProjects'

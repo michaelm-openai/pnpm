@@ -11,8 +11,8 @@ use pacquet_modules_yaml::IncludedDependencies;
 use crate::cli_args::{
     deps_tree::{
         build::{
-            BuildTreeOptions, DependenciesHierarchy, LoadedState, build_dependencies_tree,
-            importer_root_ids,
+            BuildTreeOptions, DependenciesHierarchy, InstalledMetadata, LoadedState,
+            build_dependencies_tree, importer_root_ids,
         },
         finders::{evaluate_finders, finder_candidates, resolve_finders},
         get_tree::MaxDepth,
@@ -274,8 +274,13 @@ impl ListArgs {
             lockfile_dir,
             Some(config.modules_dir.as_path()),
             self.lockfile_only,
+            InstalledMetadata::Read,
         )?;
-        let env = state.env(lockfile_dir, config.virtual_store_dir_max_length as usize);
+        let env = state.env(
+            lockfile_dir,
+            &config.virtual_store_dir,
+            config.virtual_store_dir_max_length as usize,
+        );
 
         let mut hierarchies: Vec<(PathBuf, DependenciesHierarchy)> = Vec::new();
         if self.depth == RecursionLimit::ProjectsOnly || env.is_none() {

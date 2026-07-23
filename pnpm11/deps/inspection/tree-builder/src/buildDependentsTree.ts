@@ -78,7 +78,10 @@ export async function buildDependentsTree (
   opts: {
     lockfileDir: string
     include?: { [field in DependenciesField]?: boolean }
+    checkWantedLockfileOnly?: boolean
     modulesDir?: string
+    virtualStoreDir?: string
+    virtualStoreDirMaxLength?: number
     registries?: Registries
     finders?: Finder[]
     importerInfoMap: Map<string, ImporterInfo>
@@ -87,15 +90,17 @@ export async function buildDependentsTree (
   }
 ): Promise<DependentsTree[]> {
   const modulesDir = await realpathMissing(path.join(opts.lockfileDir, opts.modulesDir ?? 'node_modules'))
-  const modules = await readModulesManifest(modulesDir)
+  const modules = opts.checkWantedLockfileOnly ? null : await readModulesManifest(modulesDir)
   const registries = normalizeRegistries({
     ...opts.registries,
     ...modules?.registries,
   })
   const storeDir = modules?.storeDir
   const storeIndex = storeDir ? new StoreIndex(storeDir) : undefined
-  const virtualStoreDir = modules?.virtualStoreDir ?? path.join(modulesDir, '.pnpm')
-  const virtualStoreDirMaxLength = modules?.virtualStoreDirMaxLength ?? 120
+  const virtualStoreDir = modules?.virtualStoreDir ?? (opts.virtualStoreDir == null
+    ? path.join(modulesDir, '.pnpm')
+    : path.resolve(opts.lockfileDir, opts.virtualStoreDir))
+  const virtualStoreDirMaxLength = modules?.virtualStoreDirMaxLength ?? opts.virtualStoreDirMaxLength ?? 120
 
   const include = opts.include ?? {
     dependencies: true,

@@ -239,6 +239,8 @@ export async function whyForPackages (
     registries?: Registries
     reportAs?: 'parseable' | 'tree' | 'json'
     modulesDir?: string
+    virtualStoreDir?: string
+    virtualStoreDirMaxLength?: number
     finders?: Finder[]
   }
 ): Promise<string> {
@@ -270,7 +272,10 @@ export async function whyForPackages (
   const trees = await buildDependentsTree(packages, projectPaths, {
     lockfileDir: opts.lockfileDir,
     include: opts.include,
+    checkWantedLockfileOnly: opts.checkWantedLockfileOnly,
     modulesDir: opts.modulesDir,
+    virtualStoreDir: opts.virtualStoreDir,
+    virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     registries: opts.registries,
     finders: opts.finders,
     importerInfoMap,

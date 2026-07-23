@@ -95,6 +95,53 @@ function createMockProject (packages: Record<string, { version: string, manifest
 }
 
 describe('buildDependentsTree', () => {
+  test('lockfile-only queries use the configured virtual-store directory and path length', async () => {
+    const packageName = '@example/package-with-an-intentionally-long-virtual-store-identity'
+    const { lockfileDir, currentPackages, importers, cleanup } = createMockProject({
+      [packageName]: { version: '1.0.0', manifest: {} },
+    })
+
+    try {
+      const depPath = refToRelativeOrThrow('1.0.0', packageName)
+      const defaultVirtualStoreDir = path.join(lockfileDir, 'node_modules', '.pnpm')
+      const virtualStoreDir = path.join(lockfileDir, 'custom_virtual_store')
+      const configuredMaxLength = 32
+      const configuredPackageDir = path.join(
+        virtualStoreDir,
+        depPathToFilename(depPath, configuredMaxLength)
+      )
+      fs.mkdirSync(virtualStoreDir, { recursive: true })
+      fs.renameSync(
+        path.join(defaultVirtualStoreDir, depPathToFilename(depPath, 120)),
+        configuredPackageDir
+      )
+
+      const trees = await buildDependentsTree([packageName], [lockfileDir], {
+        checkWantedLockfileOnly: true,
+        importerInfoMap: new Map([
+          ['.', { name: 'consumer', version: '1.0.0' }],
+        ]),
+        lockfile: {
+          lockfileVersion: '9.0',
+          importers,
+          packages: currentPackages,
+        },
+        lockfileDir,
+        virtualStoreDir,
+        virtualStoreDirMaxLength: configuredMaxLength,
+      })
+
+      expect(trees).toEqual([
+        expect.objectContaining({
+          name: packageName,
+          path: path.join(configuredPackageDir, 'node_modules', packageName),
+        }),
+      ])
+    } finally {
+      cleanup()
+    }
+  })
+
   describe('nameFormatter', () => {
     test('populates displayName on matched root and intermediate nodes', async () => {
       const { lockfileDir, currentPackages, importers, cleanup } = createMockProject({

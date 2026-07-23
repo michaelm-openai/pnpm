@@ -11,6 +11,50 @@ import { safeExeca as execa } from 'execa'
 
 const pnpmBin = path.join(import.meta.dirname, '../../../../../pnpm/bin/pnpm.mjs')
 
+test('why accepts lockfile-only dependency queries', () => {
+  expect(why.cliOptionsTypes()['lockfile-only']).toBe(Boolean)
+  expect(why.help()).toContain('--lockfile-only')
+})
+
+test('why --lockfile-only reads the wanted lockfile without node_modules', async () => {
+  prepare({
+    dependencies: {
+      '@pnpm.e2e/pkg-with-1-dep': '100.0.0',
+    },
+  })
+  await execa('node', [pnpmBin, 'install', '--registry', `http://localhost:${REGISTRY_MOCK_PORT}`])
+  fs.rmSync(path.join(process.cwd(), 'node_modules'), { force: true, recursive: true })
+
+  const output = await why.handler({
+    dir: process.cwd(),
+    lockfileOnly: true,
+    virtualStoreDirMaxLength: process.platform === 'win32' ? 60 : 120,
+  }, ['@pnpm.e2e/pkg-with-1-dep'])
+
+  expect(stripAnsi(output)).toContain('@pnpm.e2e/pkg-with-1-dep@100.0.0')
+  expect(stripAnsi(output)).toContain('project@0.0.0')
+})
+
+test('why --lockfile-only ignores malformed installed metadata', async () => {
+  prepare({
+    dependencies: {
+      '@pnpm.e2e/pkg-with-1-dep': '100.0.0',
+    },
+  })
+  await execa('node', [pnpmBin, 'install', '--registry', `http://localhost:${REGISTRY_MOCK_PORT}`])
+  fs.writeFileSync(path.join(process.cwd(), 'node_modules/.modules.yaml'), 'invalid: [\n')
+  fs.writeFileSync(path.join(process.cwd(), 'node_modules/.pnpm/lock.yaml'), 'invalid: [\n')
+
+  const output = await why.handler({
+    dir: process.cwd(),
+    lockfileOnly: true,
+    virtualStoreDirMaxLength: process.platform === 'win32' ? 60 : 120,
+  }, ['@pnpm.e2e/pkg-with-1-dep'])
+
+  expect(stripAnsi(output)).toContain('@pnpm.e2e/pkg-with-1-dep@100.0.0')
+  expect(stripAnsi(output)).toContain('project@0.0.0')
+})
+
 test('`pnpm why` should fail if no package name was provided', async () => {
   prepare()
 

@@ -9,7 +9,10 @@ use crate::{
     State,
     cli_args::{
         deps_tree::{
-            build::{LoadedState, importer_root_ids, read_project_manifest, safe_importer_dir},
+            build::{
+                InstalledMetadata, LoadedState, importer_root_ids, read_project_manifest,
+                safe_importer_dir,
+            },
             dependents::{BuildDependentsOptions, ImporterInfo, build_dependents_tree},
             finders::{evaluate_finders, finder_candidates, resolve_finders},
             graph::{BuildGraphOptions, build_dependency_graph},
@@ -46,6 +49,10 @@ pub struct WhyArgs {
     /// Show parseable output instead of tree view.
     #[clap(long)]
     pub parseable: bool,
+
+    /// Read dependencies from the wanted lockfile without checking `node_modules`.
+    #[clap(long)]
+    pub lockfile_only: bool,
 
     /// Display only the dependency graph for packages in `dependencies`
     /// and `optionalDependencies`.
@@ -106,11 +113,17 @@ impl WhyArgs {
             vec![project_dir]
         };
 
-        let loaded =
-            LoadedState::load(&lockfile_dir, Some(state.config.modules_dir.as_path()), false)?;
-        let Some(env) =
-            loaded.env(&lockfile_dir, state.config.virtual_store_dir_max_length as usize)
-        else {
+        let loaded = LoadedState::load(
+            &lockfile_dir,
+            Some(state.config.modules_dir.as_path()),
+            self.lockfile_only,
+            if self.lockfile_only { InstalledMetadata::Ignore } else { InstalledMetadata::Read },
+        )?;
+        let Some(env) = loaded.env(
+            &lockfile_dir,
+            &state.config.virtual_store_dir,
+            state.config.virtual_store_dir_max_length as usize,
+        ) else {
             return Ok(());
         };
         let lockfile = env.current_lockfile;

@@ -90,6 +90,81 @@ fn why_shows_reverse_tree_for_direct_dep() {
 }
 
 #[test]
+fn why_lockfile_only_reads_the_wanted_lockfile_without_node_modules() {
+    let (_root, workspace, _anchor) = setup();
+
+    write_manifest(&workspace, &format!(r#"{{ "{PKG}": "100.0.0" }}"#));
+    pacquet(&workspace, ["install"]).assert().success();
+    fs::remove_dir_all(workspace.join("node_modules")).expect("remove installed modules");
+
+    let output = pacquet(&workspace, ["why", PKG, "--lockfile-only"])
+        .output()
+        .expect("run lockfile-only pacquet why");
+
+    assert!(output.status.success(), "lockfile-only why should succeed: {output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains(PKG), "should read the target from pnpm-lock.yaml: {stdout}");
+    assert!(stdout.contains("test-why"), "should retain the project dependent: {stdout}");
+}
+
+#[test]
+fn why_lockfile_only_does_not_parse_malformed_installed_metadata() {
+    let (_root, workspace, _anchor) = setup();
+
+    write_manifest(&workspace, &format!(r#"{{ "{PKG}": "100.0.0" }}"#));
+    pacquet(&workspace, ["install"]).assert().success();
+    fs::write(workspace.join("node_modules/.modules.yaml"), "invalid: [\n")
+        .expect("write malformed installed modules metadata");
+    fs::write(workspace.join("node_modules/.pnpm/lock.yaml"), "invalid: [\n")
+        .expect("write malformed current lockfile");
+
+    let output = pacquet(&workspace, ["why", PKG, "--lockfile-only", "--json"])
+        .output()
+        .expect("query the wanted lockfile without parsing installed metadata");
+
+    assert!(
+        output.status.success(),
+        "installed metadata must not affect lockfile-only why: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("parse lockfile-only why output");
+    assert!(entries.iter().any(|entry| entry["name"] == PKG));
+}
+
+#[test]
+fn why_lockfile_only_uses_the_configured_virtual_store_directory() {
+    let (_root, workspace, _anchor) = setup();
+    let workspace_yaml = workspace.join("pnpm-workspace.yaml");
+    let mut settings = fs::read_to_string(&workspace_yaml).expect("read workspace settings");
+    settings.push_str("virtualStoreDir: custom-virtual-store\n");
+    fs::write(workspace_yaml, settings).expect("configure a custom virtual store");
+    write_manifest(&workspace, &format!(r#"{{ "{PKG}": "100.0.0" }}"#));
+    pacquet(&workspace, ["install"]).assert().success();
+
+    let expected_package_dir = dunce::canonicalize(workspace.join("node_modules").join(PKG))
+        .expect("resolve the installed package in the configured virtual store");
+    let output = pacquet(&workspace, ["why", PKG, "--lockfile-only", "--json"])
+        .output()
+        .expect("run lockfile-only why with a configured virtual store");
+    assert!(
+        output.status.success(),
+        "lockfile-only why should use the configured virtual store: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("parse lockfile-only why output");
+    let actual_package_dir = entries
+        .iter()
+        .find(|entry| entry["name"] == PKG)
+        .and_then(|entry| entry["path"].as_str())
+        .map(Path::new)
+        .expect("find the installed package path");
+    assert_eq!(actual_package_dir, expected_package_dir);
+}
+
+#[test]
 fn why_shows_reverse_tree_for_transitive_dep() {
     let (_root, workspace, _anchor) = setup();
 
