@@ -116,10 +116,13 @@ pub fn find_workspace_projects_no_check(
     let mut user_negation_globs: Vec<String> = Vec::new();
     for pattern in patterns {
         if let Some(body) = pattern.strip_prefix('!') {
-            if body.starts_with('/') {
+            let Some(body) = normalize_relative_pattern(body) else {
                 continue;
+            };
+            if body.ends_with("/**") {
+                user_negation_globs.push(body.clone());
             }
-            for normalized in normalize_manifest_patterns(body) {
+            for normalized in normalize_manifest_patterns(&body) {
                 Glob::new(&normalized).map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
                     pattern: pattern.clone(),
                     message: err.to_string(),
@@ -152,16 +155,49 @@ pub fn find_workspace_projects_no_check(
     let mut manifest_paths: BTreeSet<PathBuf> = BTreeSet::new();
     for pattern in include_patterns {
         for normalized in normalize_manifest_patterns(pattern) {
-            if is_literal_pattern(&normalized) && !workspace_root.join(&normalized).is_file() {
+            let (walk_root, walk_pattern) = rebase_parent_pattern(workspace_root, &normalized);
+            if is_literal_pattern(walk_pattern) && !walk_root.join(walk_pattern).is_file() {
                 continue;
             }
             let glob =
-                Glob::new(&normalized).map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
+                Glob::new(walk_pattern).map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
                     pattern: pattern.to_string(),
                     message: err.to_string(),
                 })?;
+            let skip_workspace_descendants = walk_root != workspace_root
+                && workspace_root.strip_prefix(walk_root).is_ok_and(|relative_workspace| {
+                    let literal_prefix: PathBuf = walk_pattern
+                        .split('/')
+                        .take_while(|component| is_literal_pattern(component))
+                        .collect();
+                    !literal_prefix.starts_with(relative_workspace)
+                });
 
-            let walk = glob.walk(workspace_root).not(ignore_template.clone()).map_err(|err| {
+            let rebased_negations: Vec<String> = if walk_root == workspace_root {
+                Vec::new()
+            } else {
+                user_negation_globs
+                    .iter()
+                    .filter_map(|negation| {
+                        rebase_ignore_pattern(workspace_root, walk_root, negation)
+                    })
+                    .collect()
+            };
+            let walk_ignore = if walk_root == workspace_root {
+                ignore_template.clone()
+            } else {
+                wax::any(
+                    IGNORE_PATTERNS
+                        .iter()
+                        .copied()
+                        .chain(rebased_negations.iter().map(String::as_str)),
+                )
+                .map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
+                    pattern: "<workspace ignore>".to_string(),
+                    message: err.to_string(),
+                })?
+            };
+            let walk = glob.walk(walk_root).not(walk_ignore).map_err(|err| {
                 FindWorkspaceProjectsError::InvalidGlob {
                     pattern: pattern.to_string(),
                     message: err.to_string(),
@@ -173,6 +209,11 @@ pub fn find_workspace_projects_no_check(
                     root: workspace_root.to_path_buf(),
                     source: std::io::Error::other(err.to_string()),
                 })?;
+
+                if skip_workspace_descendants && entry.path().starts_with(workspace_root) {
+                    continue;
+                }
+
                 manifest_paths.insert(entry.path().to_path_buf());
             }
         }
@@ -240,11 +281,84 @@ const PROJECT_MANIFEST_BASENAMES: &[&str] = &["package.json", "package.yaml"];
 fn normalize_manifest_patterns(pattern: &str) -> Vec<String> {
     // Each user pattern is suffixed with every supported manifest basename
     // so the glob matches manifest files rather than directories.
-    let trimmed = pattern.trim_end_matches('/');
-    if trimmed.is_empty() || trimmed == "." {
+    let normalized = if Path::new(pattern).is_absolute() {
+        pattern.trim_end_matches('/').to_string()
+    } else {
+        let Some(normalized) = normalize_relative_pattern(pattern) else {
+            return Vec::new();
+        };
+        normalized
+    };
+    if normalized.is_empty() {
         return Vec::new();
     }
-    PROJECT_MANIFEST_BASENAMES.iter().map(|basename| format!("{trimmed}/{basename}")).collect()
+    PROJECT_MANIFEST_BASENAMES.iter().map(|basename| format!("{normalized}/{basename}")).collect()
+}
+
+fn normalize_relative_pattern(pattern: &str) -> Option<String> {
+    if Path::new(pattern).is_absolute() {
+        return None;
+    }
+
+    let mut components: Vec<&str> = Vec::new();
+    let mut brace_depth = 0_usize;
+    for component in pattern.split('/') {
+        match component {
+            "" | "." => {}
+            ".." if brace_depth == 0
+                && components.last().is_some_and(|previous| *previous != "..") =>
+            {
+                components.pop();
+            }
+            _ => components.push(component),
+        }
+
+        for character in component.chars() {
+            match character {
+                '{' => brace_depth = brace_depth.saturating_add(1),
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+
+    Some(components.join("/"))
+}
+
+fn rebase_parent_pattern<'root, 'pattern>(
+    workspace_root: &'root Path,
+    pattern: &'pattern str,
+) -> (&'root Path, &'pattern str) {
+    let mut walk_root = workspace_root;
+    let mut walk_pattern = pattern;
+
+    while let Some(remainder) = walk_pattern.strip_prefix("../") {
+        walk_root = walk_root.parent().unwrap_or(walk_root);
+        walk_pattern = remainder;
+    }
+
+    (walk_root, walk_pattern)
+}
+
+fn rebase_ignore_pattern(workspace_root: &Path, walk_root: &Path, pattern: &str) -> Option<String> {
+    let (ignore_root, ignore_pattern) = rebase_parent_pattern(workspace_root, pattern);
+    let root_prefix = pathdiff::diff_paths(ignore_root, walk_root)?;
+    let mut combined = root_prefix
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if !combined.is_empty() {
+        combined.push('/');
+    }
+    combined.push_str(ignore_pattern);
+    let normalized = normalize_relative_pattern(&combined)?;
+
+    (!normalized.is_empty()
+        && normalized != ".."
+        && !normalized.starts_with("../")
+        && !Path::new(&normalized).is_absolute())
+    .then_some(normalized)
 }
 
 fn is_literal_pattern(pattern: &str) -> bool {

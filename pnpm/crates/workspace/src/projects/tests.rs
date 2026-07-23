@@ -1,6 +1,6 @@
-use super::{FindWorkspaceProjectsOpts, find_workspace_projects};
+use super::{FindWorkspaceProjectsOpts, Project, find_workspace_projects};
 use pretty_assertions::assert_eq;
-use std::fs;
+use std::{fs, path::PathBuf};
 use tempfile::TempDir;
 
 fn make_project(root: &std::path::Path, rel: &str, name: &str) {
@@ -14,6 +14,18 @@ fn make_yaml_project(root: &std::path::Path, rel: &str, name: &str) {
     let dir = root.join(rel);
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("package.yaml"), format!("name: {name}\nversion: 0.0.1\n")).unwrap();
+}
+
+fn project_names_and_roots(projects: Vec<Project>) -> Vec<(String, PathBuf)> {
+    projects
+        .into_iter()
+        .map(|project| {
+            (
+                project.manifest.value().get("name").unwrap().as_str().unwrap().to_string(),
+                project.root_dir,
+            )
+        })
+        .collect()
 }
 
 #[test]
@@ -72,6 +84,213 @@ fn direct_package_pattern_does_not_require_every_manifest_format() {
         .map(|project| project.manifest.value().get("name").unwrap().as_str().unwrap().to_string())
         .collect();
     assert_eq!(names, vec!["root".to_string(), "alpha".to_string()]);
+}
+
+#[test]
+fn expands_package_patterns_outside_workspace_root() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "packages/analytics", "@example/analytics");
+
+    for pattern in [
+        "../../packages/analytics".to_string(),
+        tmp.path().join("packages/analytics").to_string_lossy().into_owned(),
+    ] {
+        let projects = find_workspace_projects(
+            &tmp.path().join("apps/web"),
+            &FindWorkspaceProjectsOpts { patterns: Some(vec![pattern.clone()]) },
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_names_and_roots(projects),
+            vec![
+                ("web".to_string(), tmp.path().join("apps/web")),
+                ("@example/analytics".to_string(), tmp.path().join("packages/analytics")),
+            ],
+            "external pattern {pattern:?} must resolve relative to its workspace",
+        );
+    }
+}
+
+#[test]
+fn expands_glob_patterns_outside_workspace_root() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "lib/analytics", "analytics");
+    make_project(tmp.path(), "lib/platform", "platform");
+    make_project(tmp.path(), "lib/node_modules/ignored", "ignored");
+    make_project(tmp.path(), "lib/bower_components/ignored", "also-ignored");
+
+    for pattern in [
+        "../../lib/**",
+        "./../../lib/**",
+        "../../lib/./**",
+        "../../lib/../lib/**",
+        "../../lib/*/../**",
+        "../..//lib/**",
+    ] {
+        let projects = find_workspace_projects(
+            &tmp.path().join("apps/web"),
+            &FindWorkspaceProjectsOpts { patterns: Some(vec![pattern.to_string()]) },
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_names_and_roots(projects),
+            vec![
+                ("web".to_string(), tmp.path().join("apps/web")),
+                ("analytics".to_string(), tmp.path().join("lib/analytics")),
+                ("platform".to_string(), tmp.path().join("lib/platform")),
+            ],
+            "external pattern {pattern:?} must resolve relative to its workspace",
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn parent_pattern_cannot_become_an_absolute_host_path() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "host", "host");
+
+    let host_path = tmp.path().join("host");
+    let pattern = format!("../..//{}", host_path.to_string_lossy().trim_start_matches('/'));
+    let projects = find_workspace_projects(
+        &tmp.path().join("apps/web"),
+        &FindWorkspaceProjectsOpts { patterns: Some(vec![pattern]) },
+    )
+    .unwrap();
+
+    assert_eq!(
+        project_names_and_roots(projects),
+        vec![("web".to_string(), tmp.path().join("apps/web"))],
+    );
+}
+
+#[test]
+fn parent_patterns_only_select_explicit_workspace_descendants() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "apps/web/local", "local");
+    make_project(tmp.path(), "apps/sibling", "sibling");
+    make_project(tmp.path(), "lib/analytics", "analytics");
+
+    let cases = [
+        (
+            "../*/**",
+            vec![
+                ("sibling".to_string(), tmp.path().join("apps/sibling")),
+                ("web".to_string(), tmp.path().join("apps/web")),
+            ],
+        ),
+        (
+            "../../**",
+            vec![
+                ("sibling".to_string(), tmp.path().join("apps/sibling")),
+                ("web".to_string(), tmp.path().join("apps/web")),
+                ("analytics".to_string(), tmp.path().join("lib/analytics")),
+            ],
+        ),
+        (
+            "../../apps/web/local",
+            vec![
+                ("web".to_string(), tmp.path().join("apps/web")),
+                ("local".to_string(), tmp.path().join("apps/web/local")),
+            ],
+        ),
+        ("{../../lib/*,../../packages/*}", vec![("web".to_string(), tmp.path().join("apps/web"))]),
+    ];
+
+    for (pattern, expected) in cases {
+        let projects = find_workspace_projects(
+            &tmp.path().join("apps/web"),
+            &FindWorkspaceProjectsOpts { patterns: Some(vec![pattern.to_string()]) },
+        )
+        .unwrap();
+
+        assert_eq!(
+            project_names_and_roots(projects),
+            expected,
+            "parent pattern {pattern:?} must not implicitly select workspace descendants",
+        );
+    }
+}
+
+#[test]
+fn expands_external_packages_when_workspace_root_has_no_manifest() {
+    let tmp = TempDir::new().unwrap();
+    let workspace_root = tmp.path().join("workspaces/example");
+    fs::create_dir_all(&workspace_root).unwrap();
+    make_project(tmp.path(), "packages/analytics", "@example/analytics");
+
+    let projects = find_workspace_projects(
+        &workspace_root,
+        &FindWorkspaceProjectsOpts { patterns: Some(vec!["../../packages/analytics".to_string()]) },
+    )
+    .unwrap();
+
+    assert_eq!(
+        project_names_and_roots(projects),
+        vec![("@example/analytics".to_string(), tmp.path().join("packages/analytics"))],
+    );
+}
+
+#[test]
+fn negation_patterns_exclude_projects_outside_workspace_root() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "lib/analytics", "analytics");
+    make_project(tmp.path(), "lib/platform", "platform");
+    make_project(tmp.path(), "lib/blocked/private", "blocked");
+
+    let projects = find_workspace_projects(
+        &tmp.path().join("apps/web"),
+        &FindWorkspaceProjectsOpts {
+            patterns: Some(vec![
+                "../../lib/**".to_string(),
+                "!../../lib/*/../platform".to_string(),
+                "!../../lib/blocked/**".to_string(),
+                "!lib/analytics".to_string(),
+            ]),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        project_names_and_roots(projects),
+        vec![
+            ("web".to_string(), tmp.path().join("apps/web")),
+            ("analytics".to_string(), tmp.path().join("lib/analytics")),
+        ],
+    );
+}
+
+#[test]
+fn dedupes_equivalent_relative_external_package_patterns() {
+    let tmp = TempDir::new().unwrap();
+    make_project(tmp.path(), "apps/web", "web");
+    make_project(tmp.path(), "packages/analytics", "@example/analytics");
+
+    let projects = find_workspace_projects(
+        &tmp.path().join("apps/web"),
+        &FindWorkspaceProjectsOpts {
+            patterns: Some(vec![
+                "../../packages/*".to_string(),
+                "../../packages/analytics".to_string(),
+            ]),
+        },
+    )
+    .unwrap();
+
+    assert_eq!(
+        project_names_and_roots(projects),
+        vec![
+            ("web".to_string(), tmp.path().join("apps/web")),
+            ("@example/analytics".to_string(), tmp.path().join("packages/analytics")),
+        ],
+    );
 }
 
 #[test]
