@@ -33,6 +33,7 @@ pub(crate) struct RunCtx<'a> {
     pub(crate) manifest_path: &'a Path,
     pub(crate) reporter: ReporterType,
     pub(crate) recursive: bool,
+    pub(crate) all_workspaces: bool,
     pub(crate) recursive_resume_from: Option<&'a str>,
     pub(crate) recursive_report_summary: bool,
     pub(crate) recursive_no_bail: bool,
@@ -41,6 +42,7 @@ pub(crate) struct RunCtx<'a> {
     /// merged with the flag the script subcommands declare themselves.
     pub(crate) if_present: bool,
     pub(crate) config: &'a (dyn Fn() -> miette::Result<&'static mut Config> + Sync),
+    pub(crate) workspace_config: &'a (dyn Fn(&Path) -> miette::Result<Config> + Sync),
     /// Like [`Self::config`] but anchored at the pnpm home dir instead of
     /// `--dir`, so a `-g` install can't inherit the caller project's
     /// `.npmrc` network / TLS / registry settings.
@@ -84,7 +86,11 @@ impl CliArgs {
         let CliCommand::Install(install_args) = &self.command else {
             return false;
         };
-        if self.recursive || !self.filter.is_empty() || !self.filter_prod.is_empty() {
+        if self.recursive
+            || self.all_workspaces
+            || !self.filter.is_empty()
+            || !self.filter_prod.is_empty()
+        {
             return false;
         }
         let Ok(dir) = dunce::canonicalize(&self.dir) else {
@@ -146,6 +152,7 @@ impl CliArgs {
             http_proxy,
             no_proxy,
             recursive,
+            all_workspaces,
             reporter,
             filter,
             filter_prod,
@@ -218,43 +225,43 @@ impl CliArgs {
         // CLI flags are applied on top of whatever `Config::current*` loaded —
         // they are trusted input and finalize every config variant below,
         // including `self-update`'s.
-        let finalize_config =
-            |mut cfg: Config, anchor: &Path| -> miette::Result<&'static mut Config> {
-                config_overrides.apply(&mut cfg);
-                cfg.apply_proxy_cli_overrides(
-                    https_proxy.as_deref(),
-                    http_proxy.as_deref(),
-                    no_proxy.as_deref(),
-                );
-                if let Some(registry) = registry.as_deref() {
-                    apply_registry_override(&mut cfg, registry);
-                }
-                if let Some(store_dir) = store_dir.as_deref() {
-                    apply_store_dir_override::<Host>(&mut cfg, store_dir, anchor)?;
-                }
-                // `--recursive` / `--filter` / `--filter-prod` are
-                // CLI-only upstream (not `.npmrc` / yaml keys), so the
-                // global flags are threaded in here. Mirrors pnpm's
-                // `Config.recursive` / `.filter` / `.filterProd`.
-                cfg.recursive = recursive;
-                cfg.filter.clone_from(&filter);
-                cfg.filter_prod.clone_from(&filter_prod);
-                // Unlike the CLI-only selectors above, these two are
-                // genuine config keys — the flag overrides yaml / env
-                // only when actually given.
-                if !test_pattern.is_empty() {
-                    cfg.test_pattern.clone_from(&test_pattern);
-                }
-                if !changed_files_ignore_pattern.is_empty() {
-                    cfg.changed_files_ignore_pattern.clone_from(&changed_files_ignore_pattern);
-                }
-                if let Some(workspace_concurrency) = workspace_concurrency {
-                    cfg.workspace_concurrency =
-                        pacquet_config::resolve_child_concurrency(Some(workspace_concurrency));
-                }
-                Ok(Config::leak(cfg))
-            };
-        let load_config = |anchor: &Path| -> miette::Result<&'static mut Config> {
+        let finalize_config = |mut cfg: Config, anchor: &Path| -> miette::Result<Config> {
+            config_overrides.apply(&mut cfg);
+            cfg.apply_proxy_cli_overrides(
+                https_proxy.as_deref(),
+                http_proxy.as_deref(),
+                no_proxy.as_deref(),
+            );
+            if let Some(registry) = registry.as_deref() {
+                apply_registry_override(&mut cfg, registry);
+            }
+            if let Some(store_dir) = store_dir.as_deref() {
+                apply_store_dir_override::<Host>(&mut cfg, store_dir, anchor)?;
+            }
+            // `--recursive` / `--filter` / `--filter-prod` are
+            // CLI-only upstream (not `.npmrc` / yaml keys), so the
+            // global flags are threaded in here. Mirrors pnpm's
+            // `Config.recursive` / `.filter` / `.filterProd`.
+            cfg.recursive = recursive;
+            cfg.all_workspaces = all_workspaces;
+            cfg.filter.clone_from(&filter);
+            cfg.filter_prod.clone_from(&filter_prod);
+            // Unlike the CLI-only selectors above, these two are
+            // genuine config keys — the flag overrides yaml / env
+            // only when actually given.
+            if !test_pattern.is_empty() {
+                cfg.test_pattern.clone_from(&test_pattern);
+            }
+            if !changed_files_ignore_pattern.is_empty() {
+                cfg.changed_files_ignore_pattern.clone_from(&changed_files_ignore_pattern);
+            }
+            if let Some(workspace_concurrency) = workspace_concurrency {
+                cfg.workspace_concurrency =
+                    pacquet_config::resolve_child_concurrency(Some(workspace_concurrency));
+            }
+            Ok(cfg)
+        };
+        let load_config = |anchor: &Path| -> miette::Result<Config> {
             Config { npmrc_auth_file: npmrc_auth_file.clone(), ..Config::default() }
                 .current::<Host>(anchor)
                 .map_err(miette::Report::new)
@@ -264,7 +271,7 @@ impl CliArgs {
         // Resolve `.npmrc` / `pnpm-workspace.yaml` from the canonicalized
         // `--dir` rather than the process cwd, matching pnpm 11 (which
         // builds its `localPrefix` from `cliOptions.dir`, not `cwd`).
-        let config = || load_config(&dir);
+        let config = || load_config(&dir).map(Config::leak);
         // A `-g` install is isolated from the caller's project: pnpm runs it
         // with `cwd` = the pnpm home dir, so a project `.npmrc` cannot
         // influence the network / TLS / registry decisions of a *global*
@@ -275,13 +282,14 @@ impl CliArgs {
         // bin-dir check regardless.
         let pnpm_home_dir = default_pnpm_home_dir::<Host>();
         let global_config_anchor = pnpm_home_dir.as_deref().unwrap_or(&dir);
-        let global_config = || load_config(global_config_anchor);
+        let global_config = || load_config(global_config_anchor).map(Config::leak);
         let config_self_update = || -> miette::Result<&'static mut Config> {
             Config { npmrc_auth_file: npmrc_auth_file.clone(), ..Config::default() }
                 .current_for_self_update::<Host>(&dir)
                 .map_err(miette::Report::new)
                 .wrap_err("load configuration")
                 .and_then(|cfg| finalize_config(cfg, &dir))
+                .map(Config::leak)
         };
         // `require_lockfile` is the "this subcommand cannot run without a
         // lockfile loaded" signal, used by `State::init` to override
@@ -300,12 +308,14 @@ impl CliArgs {
             manifest_path: &manifest_path,
             reporter,
             recursive,
+            all_workspaces,
             recursive_resume_from: resume_from.as_deref(),
             recursive_report_summary: report_summary,
             recursive_no_bail: no_bail,
             recursive_sort: !no_sort,
             if_present,
             config: &config,
+            workspace_config: &load_config,
             global_config: &global_config,
             config_self_update: &config_self_update,
             state: &state,

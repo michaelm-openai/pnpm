@@ -10,7 +10,7 @@ import path from 'node:path'
 import { stripVTControlCharacters as stripAnsi } from 'node:util'
 
 import { isExecutedByCorepack, packageManager } from '@pnpm/cli.meta'
-import type { Config, ConfigContext } from '@pnpm/config.reader'
+import { type Config, type ConfigContext, getConfig as readConfig } from '@pnpm/config.reader'
 import { executionTimeLogger, scopeLogger } from '@pnpm/core-loggers'
 import { getSystemRuntimeVersion } from '@pnpm/engine.runtime.system-version'
 import { PnpmError } from '@pnpm/error'
@@ -113,6 +113,14 @@ export async function main (inputArgv: string[]): Promise<void> {
       onlyInheritDlxSettingsFromLocal: isDlxOrCreateCommand,
       forSelfUpdate: cmd === 'self-update',
     }) as { config: typeof config, context: ConfigContext })
+    if (config.allWorkspaces && !['list', 'ls', 'll', 'la', 'why'].includes(cmd ?? '')) {
+      throw new PnpmError(
+        'ALL_WORKSPACES_UNSUPPORTED_COMMAND',
+        '--all-workspaces is only supported by dependency inspection commands (list and why)'
+      )
+    }
+    const isLockfileOnlyInspection = config.lockfileOnly &&
+      ['list', 'ls', 'll', 'la', 'why'].includes(cmd ?? '')
     if (cmd !== 'setup' && !shouldSkipPmHandling(cmd, cliParams)) {
       if (context.wantedPackageManager != null) {
         const pm = context.wantedPackageManager
@@ -124,15 +132,13 @@ export async function main (inputArgv: string[]): Promise<void> {
           } else if (cliOptions.global) {
             globalWarn('Using --global skips the package manager check for this project')
           } else {
-            // checkPackageManager and syncEnvLockfile run regardless of how pnpm
-            // was invoked. Different developers on the same project may use
-            // corepack or invoke pnpm directly, and the lockfile's
-            // `packageManagerDependencies` entry must stay consistent across both
-            // workflows. syncEnvLockfile self-gates via shouldPersistLockfile so
-            // it only writes to the lockfile when the project opted in (via
-            // `devEngines.packageManager`, or a v12+ `packageManager` pin).
+            // Check the package manager regardless of how pnpm was invoked.
+            // Keep the lockfile consistent across Corepack and direct pnpm
+            // workflows, but never write it during a lockfile-only inspection.
             checkPackageManager(pm, { underCorepack: isExecutedByCorepack() })
-            await syncEnvLockfile(config, context)
+            if (!isLockfileOnlyInspection) {
+              await syncEnvLockfile(config, context)
+            }
           }
         }
       }
@@ -147,6 +153,7 @@ export async function main (inputArgv: string[]): Promise<void> {
     // `cmd === 'config'` at this layer, so list them explicitly — users can
     // hit the #10684 crash via any of these three entry points.
     ;({ config, context } = await installConfigDepsAndLoadHooks(config, context, {
+      installConfigDependencies: !isLockfileOnlyInspection,
       tolerateConfigDependenciesErrors: isConfigCommand,
       forSelfUpdate: cmd === 'self-update',
     }) as { config: typeof config, context: ConfigContext })
@@ -200,7 +207,10 @@ export async function main (inputArgv: string[]): Promise<void> {
   })()
 
   const printLogs = !config['parseable'] && !config['json']
-  if (printLogs) {
+  const reportStructuredWorkspaceWarnings = config.allWorkspaces &&
+    reporterType === 'ndjson' && !printLogs
+  if (reportStructuredWorkspaceWarnings) config.useStderr = true
+  if (printLogs || reportStructuredWorkspaceWarnings) {
     // `pnpm add -g` may install several isolated groups in one run, one
     // per CLI param. When that happens, force the reporter to show the
     // per-prefix progress/stats output so every group's stats line up
@@ -254,13 +264,18 @@ export async function main (inputArgv: string[]): Promise<void> {
     cliOptions['recursive'] = true
     config.recursive = true
 
-    if (!config.recursiveInstall && !config.filter && !config.filterProd) {
+    if (!config.recursiveInstall && !config.filter && !config.filterProd && !config.allWorkspaces) {
       config.filter = ['{.}...']
     }
   }
 
+  if (config.allWorkspaces) {
+    cliOptions['recursive'] = true
+    config.recursive = true
+  }
+
   if (cliOptions['recursive']) {
-    const wsDir = workspaceDir ?? process.cwd()
+    const wsDir = workspaceDir ?? (config.allWorkspaces ? config.dir : process.cwd())
 
     config.filter = config.filter ?? []
     config.filterProd = config.filterProd ?? []
@@ -284,6 +299,7 @@ export async function main (inputArgv: string[]): Promise<void> {
     }
 
     const filterResults = await filterProjectsFromDir(wsDir, filters, {
+      allWorkspaces: config.allWorkspaces,
       engineStrict: config.engineStrict,
       nodeVersion: config.nodeVersion,
       patterns: config.workspacePackagePatterns,
@@ -293,8 +309,42 @@ export async function main (inputArgv: string[]): Promise<void> {
       testPattern: config.testPattern,
       changedFilesIgnorePattern: config.changedFilesIgnorePattern,
       useGlobDirFiltering: !config.legacyDirFiltering,
+      lockfileDir: config.lockfileDir,
+      modulesDir: config.modulesDir,
+      virtualStoreDir: config.virtualStoreDir,
+      virtualStoreDirMaxLength: config.virtualStoreDirMaxLength,
+      finders: context.finders,
       sharedWorkspaceLockfile: config.sharedWorkspaceLockfile,
+      ...(config.allWorkspaces
+        ? {
+          resolveWorkspaceConfig: async (nestedWorkspaceDir: string) => {
+            const { config: initialNestedConfig, context: initialNestedContext, warnings } = await readConfig({
+              cliOptions: { ...cliOptions, dir: nestedWorkspaceDir },
+              packageManager,
+              workspaceDir: nestedWorkspaceDir,
+            })
+            for (const message of warnings) {
+              logger.warn({ message, prefix: nestedWorkspaceDir })
+            }
+            const { config: nestedConfig, context: nestedContext } =
+              await installConfigDepsAndLoadHooks(initialNestedConfig, initialNestedContext, {
+                installConfigDependencies: false,
+              })
+            return {
+              ...nestedConfig,
+              ...(nestedContext.finders == null ? {} : { finders: nestedContext.finders }),
+            }
+          },
+        }
+        : {}),
     })
+
+    for (const { workspaceDir: skippedWorkspaceDir, error } of filterResults.skippedWorkspaceDirs ?? []) {
+      logger.warn({
+        message: `Skipping invalid nested pnpm workspace: ${error.message}`,
+        prefix: skippedWorkspaceDir,
+      })
+    }
 
     if (filterResults.allProjects.length === 0) {
       if (printLogs) {
@@ -304,6 +354,7 @@ export async function main (inputArgv: string[]): Promise<void> {
       return
     }
     context.allProjectsGraph = filterResults.allProjectsGraph
+    context.workspaceProjectContexts = filterResults.workspaceProjectContexts
     context.selectedProjectsGraph = filterResults.selectedProjectsGraph
     context.prodAllProjectsGraph = filterResults.prodAllProjectsGraph
     context.prodOnlySelectedProjectDirs = filterResults.prodOnlySelectedProjectDirs
@@ -318,7 +369,7 @@ export async function main (inputArgv: string[]): Promise<void> {
       // "change" operates on the whole workspace through allProjects, so an
       // empty selection (e.g. run from a directory without packages beneath
       // it) must not skip the command.
-      if (cmd !== 'list' && cmd !== 'change') {
+      if (cmd !== 'list' && cmd !== 'change' && !(config.allWorkspaces && cmd === 'why')) {
         process.exitCode = 0
         return
       }

@@ -117,12 +117,26 @@ struct WalkCtx<'a> {
     visited: HashSet<TreeNodeId>,
     /// Nodes already fully expanded, for deduplication across branches.
     expanded: HashSet<TreeNodeId>,
+    expand_workspace_importers: bool,
 }
 
 /// Scan every package node of the graph for search matches and build
 /// the reverse tree of each match. Each distinct depPath (peer-variant)
 /// is a separate result.
 pub(crate) fn build_dependents_tree(opts: &BuildDependentsOptions<'_>) -> Vec<DependentsTree> {
+    build_dependents_tree_impl(opts, false)
+}
+
+pub(crate) fn build_all_workspace_dependents_tree(
+    opts: &BuildDependentsOptions<'_>,
+) -> Vec<DependentsTree> {
+    build_dependents_tree_impl(opts, true)
+}
+
+fn build_dependents_tree_impl(
+    opts: &BuildDependentsOptions<'_>,
+    include_workspace_importers: bool,
+) -> Vec<DependentsTree> {
     let lockfile = opts.env.current_lockfile;
     let reverse_map = invert_graph(opts.graph);
     let resolved_nodes = resolve_package_nodes(opts.env, opts.graph);
@@ -130,15 +144,39 @@ pub(crate) fn build_dependents_tree(opts: &BuildDependentsOptions<'_>) -> Vec<De
     let mut trees: Vec<DependentsTree> = Vec::new();
 
     for node_id in opts.graph.nodes.keys() {
-        let TreeNodeId::Package(dep_path) = node_id else {
-            continue;
-        };
-        if !lockfile.snapshots.as_ref().is_some_and(|snapshots| snapshots.contains_key(dep_path)) {
-            continue;
-        }
-        let (name, version) = name_ver_from_dep_path(lockfile, dep_path);
-        let Some(resolved) = resolved_nodes.get(node_id) else {
-            continue;
+        let (name, version, path, peers_suffix_hash) = match node_id {
+            TreeNodeId::Package(dep_path) => {
+                if !lockfile
+                    .snapshots
+                    .as_ref()
+                    .is_some_and(|snapshots| snapshots.contains_key(dep_path))
+                {
+                    continue;
+                }
+                let Some(resolved) = resolved_nodes.get(node_id) else {
+                    continue;
+                };
+                let (name, version) = name_ver_from_dep_path(lockfile, dep_path);
+                (
+                    name,
+                    version,
+                    resolved.path.to_string_lossy().into_owned(),
+                    peers_suffix_hash(dep_path),
+                )
+            }
+            TreeNodeId::Importer(importer_id) if include_workspace_importers => {
+                let Some(info) = opts.importer_info.get(importer_id) else {
+                    continue;
+                };
+                if !reverse_map.contains_key(node_id) {
+                    continue;
+                }
+                let path = pacquet_fs::lexical_normalize(
+                    &opts.env.lockfile_dir.join(std::path::Path::new(importer_id)),
+                );
+                (info.name.clone(), info.version.clone(), path.to_string_lossy().into_owned(), None)
+            }
+            TreeNodeId::Importer(_) => continue,
         };
 
         // Canonical name first, then aliases from incoming edges
@@ -166,6 +204,7 @@ pub(crate) fn build_dependents_tree(opts: &BuildDependentsOptions<'_>) -> Vec<De
             importer_info: opts.importer_info,
             visited: HashSet::from([node_id.clone()]),
             expanded: HashSet::new(),
+            expand_workspace_importers: include_workspace_importers,
         };
         let dependents = walk_reverse(&mut ctx, node_id, 0);
 
@@ -173,8 +212,8 @@ pub(crate) fn build_dependents_tree(opts: &BuildDependentsOptions<'_>) -> Vec<De
             name,
             display_name: None,
             version,
-            path: Some(resolved.path.to_string_lossy().into_owned()),
-            peers_suffix_hash: peers_suffix_hash(dep_path),
+            path: Some(path),
+            peers_suffix_hash,
             dependents,
             search_message: matched.message().map(str::to_string),
         });
@@ -318,6 +357,19 @@ fn walk_reverse(ctx: &mut WalkCtx<'_>, node_id: &TreeNodeId, depth: usize) -> Ve
                     .importers
                     .get(importer_id.as_str())
                     .and_then(|importer| dep_field_for_alias(&edge.alias, importer));
+
+                if ctx.expand_workspace_importers && ctx.reverse_map.contains_key(&edge.parent) {
+                    if ctx.expanded.contains(&edge.parent) {
+                        node.deduped = true;
+                    } else {
+                        ctx.visited.insert(edge.parent.clone());
+                        ctx.expanded.insert(edge.parent.clone());
+                        let child_dependents = walk_reverse(ctx, &edge.parent, depth + 1);
+                        ctx.visited.remove(&edge.parent);
+                        node.dependents =
+                            if child_dependents.is_empty() { None } else { Some(child_dependents) };
+                    }
+                }
                 dependents.push(node);
             }
             TreeNodeId::Package(dep_path) => {
@@ -420,3 +472,6 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         _ => left.cmp(right),
     }
 }
+
+#[cfg(test)]
+mod tests;

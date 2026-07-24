@@ -91,6 +91,42 @@ pub fn find_workspace_projects(
     find_workspace_projects_no_check(workspace_root, opts)
 }
 
+/// Find the current workspace and every nested workspace, excluding installed dependencies.
+pub fn find_workspace_roots(
+    workspace_root: &Path,
+) -> Result<Vec<PathBuf>, FindWorkspaceProjectsError> {
+    let pattern = "**/pnpm-workspace.yaml";
+    let glob = Glob::new(pattern).map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
+        pattern: pattern.to_string(),
+        message: err.to_string(),
+    })?;
+    let ignored =
+        wax::any(["**/.*/**", "**/.git/**", "**/bower_components/**", "**/node_modules/**"])
+            .map_err(|err| FindWorkspaceProjectsError::InvalidGlob {
+                pattern: "<built-in workspace ignore>".to_string(),
+                message: err.to_string(),
+            })?;
+    let walk = glob.walk(workspace_root).not(ignored).map_err(|err| {
+        FindWorkspaceProjectsError::InvalidGlob {
+            pattern: pattern.to_string(),
+            message: err.to_string(),
+        }
+    })?;
+    let mut roots = BTreeSet::from([workspace_root.to_path_buf()]);
+
+    for entry in walk {
+        let entry = entry.map_err(|err| FindWorkspaceProjectsError::Walk {
+            root: workspace_root.to_path_buf(),
+            source: std::io::Error::other(err.to_string()),
+        })?;
+        if let Some(root) = entry.path().parent() {
+            roots.insert(root.to_path_buf());
+        }
+    }
+
+    Ok(roots.into_iter().collect())
+}
+
 /// Skip-validation variant.
 pub fn find_workspace_projects_no_check(
     workspace_root: &Path,

@@ -38,7 +38,7 @@ export function getTreeNodeChildId (opts: GetTreeNodeChildIdOpts): TreeNodeId | 
       // A 'link:' reference may refer to a package outside of the pnpm workspace.
       // Return undefined in that case since it would be difficult to list/traverse
       // that package outside of the pnpm workspace.
-      const isLinkOutsideWorkspace = opts.importers[childImporterId] == null
+      const isLinkOutsideWorkspace = !Object.hasOwn(opts.importers, childImporterId)
       return isLinkOutsideWorkspace
         ? undefined
         : { type: 'importer', importerId: childImporterId }

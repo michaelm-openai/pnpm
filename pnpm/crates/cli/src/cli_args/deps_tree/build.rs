@@ -16,6 +16,7 @@ use pacquet_modules_yaml::{
     DEFAULT_VIRTUAL_STORE_DIR_MAX_LENGTH, Host, IncludedDependencies, Modules,
     read_modules_manifest,
 };
+use pacquet_workspace::Project;
 
 use super::{
     DependencyNode, TreeNodeId,
@@ -32,6 +33,7 @@ pub(crate) const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org/";
 /// against. Owns the loaded lockfiles; [`LoadedState::env`] borrows them.
 pub(crate) struct LoadedState {
     pub modules_dir: PathBuf,
+    pub virtual_store_dir: PathBuf,
     pub modules: Option<Modules>,
     pub current_lockfile: Option<Lockfile>,
     pub wanted_lockfile: Option<Lockfile>,
@@ -48,6 +50,7 @@ impl LoadedState {
     pub(crate) fn load(
         lockfile_dir: &Path,
         modules_dir_opt: Option<&Path>,
+        virtual_store_dir_opt: Option<&Path>,
         check_wanted_lockfile_only: bool,
         installed_metadata: InstalledMetadata,
     ) -> miette::Result<LoadedState> {
@@ -57,24 +60,34 @@ impl LoadedState {
             None => lockfile_dir.join("node_modules"),
         };
         let modules_dir = realpath_missing(&modules_dir_raw);
-        let (modules, current_lockfile) = match installed_metadata {
-            InstalledMetadata::Ignore => (None, None),
+        let modules = match installed_metadata {
+            InstalledMetadata::Ignore => None,
+            InstalledMetadata::Read => read_modules_manifest::<Host>(&modules_dir)
+                .into_diagnostic()
+                .wrap_err("read the modules manifest")?,
+        };
+        let virtual_store_dir = match &modules {
+            Some(modules) => PathBuf::from(&modules.virtual_store_dir),
+            None => match virtual_store_dir_opt {
+                Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+                Some(dir) => lockfile_dir.join(dir),
+                None => modules_dir.join(".pnpm"),
+            },
+        };
+        let current_lockfile = match installed_metadata {
+            InstalledMetadata::Ignore => None,
             InstalledMetadata::Read => {
-                let modules = read_modules_manifest::<Host>(&modules_dir)
+                Lockfile::load_current_from_virtual_store_dir(&virtual_store_dir)
                     .into_diagnostic()
-                    .wrap_err("read the modules manifest")?;
-                let current_lockfile =
-                    Lockfile::load_current_from_virtual_store_dir(&modules_dir.join(".pnpm"))
-                        .into_diagnostic()
-                        .wrap_err("load the current lockfile")?;
-                (modules, current_lockfile)
+                    .wrap_err("load the current lockfile")?
             }
         };
         let wanted_lockfile = Lockfile::load_wanted_from_dir(lockfile_dir)
-            .into_diagnostic()
+            .map_err(miette::Report::new)
             .wrap_err("load the wanted lockfile")?;
         Ok(LoadedState {
             modules_dir,
+            virtual_store_dir,
             modules,
             current_lockfile,
             wanted_lockfile,
@@ -96,7 +109,6 @@ impl LoadedState {
     pub(crate) fn env<'a>(
         &'a self,
         lockfile_dir: &Path,
-        configured_virtual_store_dir: &Path,
         virtual_store_dir_max_length: usize,
     ) -> Option<PkgInfoEnv<'a>> {
         let lockfile = self.lockfile_to_use()?;
@@ -109,20 +121,10 @@ impl LoadedState {
                 registries.insert(key.clone(), url.clone());
             }
         }
-        let virtual_store_dir = match &self.modules {
-            Some(modules) if !modules.virtual_store_dir.is_empty() => {
-                let dir = PathBuf::from(&modules.virtual_store_dir);
-                if dir.is_absolute() { dir } else { self.modules_dir.join(dir) }
-            }
-            _ if configured_virtual_store_dir.is_absolute() => {
-                configured_virtual_store_dir.to_path_buf()
-            }
-            _ => lockfile_dir.join(configured_virtual_store_dir),
-        };
         Some(PkgInfoEnv {
             lockfile_dir: lockfile_dir.to_path_buf(),
             modules_dir: self.modules_dir.clone(),
-            virtual_store_dir,
+            virtual_store_dir: self.virtual_store_dir.clone(),
             virtual_store_dir_max_length: self.modules.as_ref().map_or(
                 virtual_store_dir_max_length,
                 |modules| {
@@ -160,6 +162,7 @@ pub(crate) struct DependenciesHierarchy {
 
 pub(crate) struct BuildTreeOptions<'a> {
     pub lockfile_dir: &'a Path,
+    pub workspace_project_index: Option<&'a WorkspaceProjectIndex>,
     pub depth: MaxDepth,
     pub include: IncludedDependencies,
     pub exclude_peer_dependencies: bool,
@@ -231,6 +234,7 @@ fn hierarchy_for_project(
     let get_tree_opts = GetTreeOptions {
         env,
         graph,
+        workspace_project_index: opts.workspace_project_index,
         exclude_peer_dependencies: opts.exclude_peer_dependencies,
         only_projects: opts.only_projects,
         search: opts.search,
@@ -323,6 +327,52 @@ pub(crate) fn importer_id_for(lockfile_dir: &Path, project_dir: &Path) -> String
 pub(crate) fn safe_importer_dir(lockfile_dir: &Path, importer_id: &str) -> Option<PathBuf> {
     pacquet_package_manager::validate_importer_id(importer_id).ok()?;
     Some(pacquet_package_manager::importer_root_dir(lockfile_dir, importer_id))
+}
+
+pub(crate) struct WorkspaceProjectIndex {
+    roots: HashMap<PathBuf, (PathBuf, PathBuf)>,
+}
+
+impl WorkspaceProjectIndex {
+    pub(crate) fn new(projects: &[Project]) -> Self {
+        let roots = projects
+            .iter()
+            .filter_map(|project| {
+                let canonical_root = dunce::canonicalize(&project.root_dir).ok()?;
+                Some((
+                    lexical_normalize(&project.root_dir),
+                    (project.root_dir.clone(), canonical_root),
+                ))
+            })
+            .collect();
+        Self { roots }
+    }
+
+    pub(crate) fn contains_project(&self, project_dir: &Path) -> bool {
+        let normalized = lexical_normalize(project_dir);
+        let Some((_, canonical_project)) = self.roots.get(&normalized) else {
+            return false;
+        };
+        dunce::canonicalize(normalized).is_ok_and(|candidate| candidate == *canonical_project)
+    }
+}
+
+/// Resolve an importer only within its lockfile or a known discovered workspace project.
+pub(crate) fn authorized_importer_dir(
+    lockfile_dir: &Path,
+    importer_id: &str,
+    workspace_projects: Option<&WorkspaceProjectIndex>,
+) -> Option<PathBuf> {
+    let Some(workspace_projects) = workspace_projects else {
+        return safe_importer_dir(lockfile_dir, importer_id);
+    };
+    if Path::new(importer_id).is_absolute() || importer_id.contains('\\') {
+        return None;
+    }
+    let candidate = lexical_normalize(&lockfile_dir.join(importer_id));
+    let (project_dir, canonical_project_dir) = workspace_projects.roots.get(&candidate)?;
+    let canonical_importer_dir = dunce::canonicalize(candidate).ok()?;
+    (canonical_importer_dir == *canonical_project_dir).then(|| project_dir.clone())
 }
 
 /// Resolve symlinks in the deepest existing ancestor of `path`,

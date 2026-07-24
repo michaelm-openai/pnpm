@@ -94,6 +94,55 @@ function createMockProject (packages: Record<string, { version: string, manifest
   }
 }
 
+function createMockLinkedWorkspace (projects: Record<string, {
+  name: string
+  version: string
+  dependencies?: Record<string, string>
+}>): {
+  lockfileDir: string
+  importers: Record<ProjectId, ProjectSnapshot>
+  importerInfoMap: Map<string, { name: string, version: string, manifest: { name: string, version: string } }>
+  cleanup: () => void
+} {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-linked-importer-test-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  fs.mkdirSync(lockfileDir, { recursive: true })
+
+  const importers = {} as Record<ProjectId, ProjectSnapshot>
+  const importerInfoMap = new Map<string, {
+    name: string
+    version: string
+    manifest: { name: string, version: string }
+  }>()
+
+  for (const [importerId, project] of Object.entries(projects)) {
+    const projectDir = path.resolve(lockfileDir, importerId)
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.writeFileSync(path.join(projectDir, 'package.json'), JSON.stringify({
+      name: project.name,
+      version: project.version,
+      dependencies: project.dependencies,
+    }))
+
+    importers[importerId as ProjectId] = {
+      dependencies: project.dependencies,
+      specifiers: project.dependencies ?? {},
+    } as ProjectSnapshot
+    importerInfoMap.set(importerId, {
+      name: project.name,
+      version: project.version,
+      manifest: { name: project.name, version: project.version },
+    })
+  }
+
+  return {
+    lockfileDir,
+    importers,
+    importerInfoMap,
+    cleanup: () => fs.rmSync(fixtureDir, { recursive: true, force: true }),
+  }
+}
+
 describe('buildDependentsTree', () => {
   test('lockfile-only queries use the configured virtual-store directory and path length', async () => {
     const packageName = '@example/package-with-an-intentionally-long-virtual-store-identity'
@@ -137,6 +186,293 @@ describe('buildDependentsTree', () => {
           path: path.join(configuredPackageDir, 'node_modules', packageName),
         }),
       ])
+    } finally {
+      cleanup()
+    }
+  })
+
+  describe('linked workspace importers', () => {
+    test('does not change ordinary why results without the all-workspaces option', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { '@example/analytics': 'link:packages/analytics' },
+        },
+        'packages/analytics': { name: '@example/analytics', version: '2.0.0' },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toEqual([])
+      } finally {
+        cleanup()
+      }
+    })
+
+    test('finds linked workspace importers at their real source-project paths', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { '@example/analytics': 'link:packages/analytics' },
+        },
+        'packages/analytics': { name: '@example/analytics', version: '2.0.0' },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toEqual([{
+          name: '@example/analytics',
+          displayName: undefined,
+          version: '2.0.0',
+          path: path.join(lockfileDir, 'packages/analytics'),
+          dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+        }])
+      } finally {
+        cleanup()
+      }
+    })
+
+    test('matches linked workspace packages by their dependency alias', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { 'analytics-alias': 'link:packages/analytics' },
+        },
+        'packages/analytics': { name: '@example/analytics', version: '2.0.0' },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['analytics-alias'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toHaveLength(1)
+        expect(trees[0]).toMatchObject({
+          name: '@example/analytics',
+          path: path.join(lockfileDir, 'packages/analytics'),
+          dependents: [{ name: 'consumer', depField: 'dependencies' }],
+        })
+      } finally {
+        cleanup()
+      }
+    })
+
+    test('follows an external linked importer only when the lockfile declares it', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { '@example/analytics': 'link:../analytics' },
+        },
+        '../analytics': { name: '@example/analytics', version: '2.0.0' },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toHaveLength(1)
+        expect(trees[0]).toMatchObject({
+          name: '@example/analytics',
+          path: path.resolve(lockfileDir, '../analytics'),
+          dependents: [{ name: 'consumer', depField: 'dependencies' }],
+        })
+
+        const undeclaredImporters = Object.fromEntries(
+          Object.entries(importers).filter(([importerId]) => importerId !== '../analytics')
+        ) as Record<ProjectId, ProjectSnapshot>
+        const undeclaredTrees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: {
+            lockfileVersion: '9.0',
+            importers: undeclaredImporters,
+            packages: {},
+          },
+        })
+
+        expect(undeclaredTrees).toEqual([])
+      } finally {
+        cleanup()
+      }
+    })
+
+    test('retains transitive reverse paths through linked workspace importers', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { middle: 'link:packages/middle' },
+        },
+        'packages/middle': {
+          name: 'middle',
+          version: '2.0.0',
+          dependencies: { '@example/analytics': 'link:../analytics' },
+        },
+        'packages/analytics': { name: '@example/analytics', version: '3.0.0' },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toHaveLength(1)
+        expect(trees[0]).toMatchObject({
+          name: '@example/analytics',
+          dependents: [{
+            name: 'middle',
+            version: '2.0.0',
+            depField: 'dependencies',
+            dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+          }],
+        })
+      } finally {
+        cleanup()
+      }
+    })
+
+    test('marks cycles through linked workspace importers', async () => {
+      const { lockfileDir, importers, importerInfoMap, cleanup } = createMockLinkedWorkspace({
+        '.': {
+          name: 'consumer',
+          version: '1.0.0',
+          dependencies: { '@example/analytics': 'link:packages/analytics' },
+        },
+        'packages/analytics': {
+          name: '@example/analytics',
+          version: '2.0.0',
+          dependencies: { consumer: 'link:../..' },
+        },
+      })
+
+      try {
+        const trees = await buildDependentsTree(['@example/analytics'], [lockfileDir], {
+          lockfileDir,
+          importerInfoMap,
+          includeLinkedWorkspaceImporters: true,
+          lockfile: { lockfileVersion: '9.0', importers, packages: {} },
+        })
+
+        expect(trees).toHaveLength(1)
+        expect(trees[0].dependents).toMatchObject([{
+          name: 'consumer',
+          depField: 'dependencies',
+          dependents: [{ name: '@example/analytics', version: '2.0.0', circular: true }],
+        }])
+      } finally {
+        cleanup()
+      }
+    })
+  })
+
+  test('does not deduplicate workspace importer leaves', async () => {
+    const { lockfileDir, currentPackages, importers, cleanup } = createMockProject({
+      target: { version: '1.0.0', manifest: {} },
+      bridge: { version: '1.0.0', manifest: {}, deps: ['target'] },
+    })
+
+    try {
+      const trees = await buildDependentsTree(['target'], [lockfileDir], {
+        lockfileDir,
+        importerInfoMap: new Map([
+          ['.', { name: 'consumer', version: '1.0.0' }],
+        ]),
+        includeLinkedWorkspaceImporters: true,
+        lockfile: {
+          lockfileVersion: '9.0',
+          importers,
+          packages: currentPackages,
+        },
+      })
+
+      expect(trees).toHaveLength(1)
+      expect(trees[0].dependents).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: 'consumer' }),
+        expect.objectContaining({
+          name: 'bridge',
+          dependents: [expect.objectContaining({ name: 'consumer' })],
+        }),
+      ]))
+      expect(trees[0].dependents.find(({ name }) => name === 'consumer')).not.toHaveProperty('deduped')
+      const bridge = trees[0].dependents.find(({ name }) => name === 'bridge')
+      expect(bridge?.dependents?.[0]).not.toHaveProperty('deduped')
+    } finally {
+      cleanup()
+    }
+  })
+
+  test('uses the owner-specific virtual store, virtual-store limit, and modules directory', async () => {
+    const packageName = '@example/package-with-an-intentionally-long-virtual-store-identity'
+    const { lockfileDir, currentPackages, importers, cleanup } = createMockProject({
+      [packageName]: {
+        version: '1.0.0',
+        manifest: {},
+      },
+    })
+
+    try {
+      const depPath = refToRelativeOrThrow('1.0.0', packageName)
+      const modulesDir = path.join(lockfileDir, 'custom_modules')
+      const virtualStoreDir = path.join(lockfileDir, 'custom_virtual_store')
+      const virtualStoreDirMaxLength = 32
+      const originalPackageDir = path.join(
+        lockfileDir,
+        'node_modules/.pnpm',
+        depPathToFilename(depPath, 120)
+      )
+      const customPackageDir = path.join(
+        virtualStoreDir,
+        depPathToFilename(depPath, virtualStoreDirMaxLength)
+      )
+      fs.mkdirSync(path.dirname(customPackageDir), { recursive: true })
+      fs.renameSync(originalPackageDir, customPackageDir)
+
+      const trees = await buildDependentsTree([packageName], [lockfileDir], {
+        lockfileDir,
+        modulesDir,
+        virtualStoreDir,
+        virtualStoreDirMaxLength,
+        importerInfoMap: new Map([
+          ['.', { name: 'consumer', version: '1.0.0' }],
+        ]),
+        lockfile: {
+          lockfileVersion: '9.0',
+          importers,
+          packages: currentPackages,
+        },
+      })
+
+      expect(trees).toHaveLength(1)
+      expect(trees[0]).toMatchObject({
+        name: packageName,
+        path: path.join(customPackageDir, 'node_modules', packageName),
+      })
     } finally {
       cleanup()
     }

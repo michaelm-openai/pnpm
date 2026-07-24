@@ -1389,6 +1389,9 @@ pub struct Config {
     /// diverges.
     pub recursive: bool,
 
+    /// Include the current workspace and every nested workspace in a recursive query.
+    pub all_workspaces: bool,
+
     /// `--filter` selectors, one raw selector string per entry
     /// (`@scope/*`, `./pkg`, `foo...`, `!bar`, ...), parsed by
     /// `pacquet-workspace-projects-filter`. A CLI-only array: not a

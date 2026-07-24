@@ -4,8 +4,8 @@ import { promisify } from 'node:util'
 
 import { expect, test } from '@jest/globals'
 import type { PnpmError } from '@pnpm/error'
-import type { ProjectRootDir } from '@pnpm/types'
-import { filterProjectsBySelectorObjects, filterWorkspaceProjects, type ProjectGraph } from '@pnpm/workspace.projects-filter'
+import type { Finder, ProjectRootDir } from '@pnpm/types'
+import { filterProjectsBySelectorObjects, filterProjectsFromDir, filterWorkspaceProjects, type ProjectGraph } from '@pnpm/workspace.projects-filter'
 import type { BaseProject } from '@pnpm/workspace.projects-graph'
 import { isCI } from 'ci-info'
 import { safeExeca as execa } from 'execa'
@@ -18,6 +18,486 @@ import './parseProjectSelector.js'
 
 const touch = promisify(touchCB)
 const mkdir = promisify(fs.mkdir)
+
+test.each([
+  {
+    description: 'includes production and development file references',
+    followProdDepsOnly: false,
+    expected: [
+      'external-workspace-app',
+      'nested-core-app',
+      'nested-dev-app',
+      'nested-local-remark-app',
+      'nested-platform-app',
+      'root-remark-app',
+      'split-core-app',
+    ],
+  },
+  {
+    description: 'excludes development file references with production filters',
+    followProdDepsOnly: true,
+    expected: [
+      'external-workspace-app',
+      'nested-core-app',
+      'nested-local-remark-app',
+      'nested-platform-app',
+      'root-remark-app',
+      'split-core-app',
+    ],
+  },
+])('all-workspaces reverse filtering $description', async ({ expected, followProdDepsOnly }) => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const splitWorkspaceDir = path.join(workspaceDir, 'split')
+  const settingsOnlyWorkspaceDir = path.join(workspaceDir, 'settings-only')
+  const invalidWorkspaceDir = path.join(workspaceDir, 'invalid')
+  const manifests: Array<[string, Record<string, unknown>]> = [
+    ['package.json', { name: 'root', version: '1.0.0' }],
+    ['packages/core/package.json', { name: '@example/core', version: '1.0.0' }],
+    ['packages/platform/package.json', { name: '@example/platform', version: '1.0.0' }],
+    ['packages/remark/package.json', { name: '@example/remark', version: '1.0.0' }],
+    ['packages/remark-app/package.json', {
+      name: 'root-remark-app',
+      version: '1.0.0',
+      dependencies: { '@example/remark': 'workspace:*' },
+    }],
+    ['nested/package.json', { name: 'nested-root', version: '1.0.0' }],
+    ['nested/apps/core/package.json', {
+      name: 'nested-core-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../../packages/core' },
+    }],
+    ['nested/apps/dev/package.json', {
+      name: 'nested-dev-app',
+      version: '1.0.0',
+      devDependencies: { '@example/core': 'file:../../../packages/core' },
+    }],
+    ['nested/apps/platform/package.json', {
+      name: 'nested-platform-app',
+      version: '1.0.0',
+      dependencies: { '@example/platform': 'file:../../../packages/platform' },
+    }],
+    ['nested/apps/remark/package.json', {
+      name: '@example/remark',
+      version: '2.0.0',
+    }],
+    ['nested/apps/remark-app/package.json', {
+      name: 'nested-local-remark-app',
+      version: '1.0.0',
+      dependencies: { '@example/remark': 'workspace:*' },
+    }],
+    ['nested/apps/archive/package.json', {
+      name: 'nested-archive-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../../archives/core-1.0.0.tgz' },
+    }],
+    ['nested/apps/excluded/package.json', {
+      name: 'nested-excluded-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../../packages/core' },
+    }],
+    ['outside/package.json', {
+      name: 'external-workspace-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'workspace:*' },
+    }],
+    ['split/package.json', { name: 'split-root', version: '1.0.0' }],
+    ['split/apps/core/package.json', {
+      name: 'split-core-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../../packages/core' },
+    }],
+    ['split/apps/workspace-protocol/package.json', {
+      name: 'split-invalid-workspace-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'workspace:../../../packages/core' },
+    }],
+    ['settings-only/package.json', { name: 'settings-only-root', version: '1.0.0' }],
+    ['settings-only/unlisted/package.json', {
+      name: 'settings-only-unlisted-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../packages/core' },
+    }],
+  ]
+
+  fs.mkdirSync(nestedWorkspaceDir, { recursive: true })
+  fs.mkdirSync(splitWorkspaceDir, { recursive: true })
+  fs.mkdirSync(settingsOnlyWorkspaceDir, { recursive: true })
+  fs.mkdirSync(invalidWorkspaceDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n  - "!apps/excluded"\n  - ../outside\n  - ../packages/core\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, '.npmrc'), 'shared-workspace-lockfile = false\nlink-workspace-packages = true\nmodules-dir = ignored_modules\n')
+  fs.writeFileSync(path.join(splitWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\nsharedWorkspaceLockfile: false\nmodulesDir: nested_modules\n')
+  fs.writeFileSync(path.join(splitWorkspaceDir, '.npmrc'), 'shared-workspace-lockfile = true\nmodules-dir = ignored_modules\n')
+  fs.writeFileSync(path.join(settingsOnlyWorkspaceDir, 'pnpm-workspace.yaml'), 'linkWorkspacePackages: true\n')
+  fs.writeFileSync(path.join(invalidWorkspaceDir, 'pnpm-workspace.yaml'), 'packages: [\n')
+
+  for (const [manifestPath, manifest] of manifests) {
+    const absoluteManifestPath = path.join(workspaceDir, manifestPath)
+    fs.mkdirSync(path.dirname(absoluteManifestPath), { recursive: true })
+    fs.writeFileSync(absoluteManifestPath, JSON.stringify(manifest))
+  }
+
+  const result = await filterProjectsFromDir(workspaceDir, [
+    { filter: '...^@example/core', followProdDepsOnly },
+    { filter: '...^@example/platform', followProdDepsOnly },
+    { filter: '...^@example/remark', followProdDepsOnly },
+  ], {
+    allWorkspaces: true,
+    linkWorkspacePackages: false,
+    prefix: workspaceDir,
+    workspaceDir,
+  })
+
+  expect(Object.values(result.selectedProjectsGraph)
+    .map(({ package: project }) => project.manifest.name)
+    .sort()
+  ).toStrictEqual(expected)
+  expect(result.allProjectsGraph[path.join(nestedWorkspaceDir, 'apps/remark-app') as ProjectRootDir].dependencies)
+    .toContain(path.join(nestedWorkspaceDir, 'apps/remark'))
+  expect(result.allProjectsGraph[path.join(nestedWorkspaceDir, 'apps/remark-app') as ProjectRootDir].dependencies)
+    .not.toContain(path.join(workspaceDir, 'packages/remark'))
+  expect(result.workspaceProjectContexts).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      workspaceDir,
+      lockfileDir: workspaceDir,
+      projectDirs: expect.arrayContaining([path.join(workspaceDir, 'packages/core')]),
+    }),
+    expect.objectContaining({
+      workspaceDir: nestedWorkspaceDir,
+      lockfileDir: nestedWorkspaceDir,
+      projectDirs: expect.arrayContaining([
+        path.join(workspaceDir, 'packages/core'),
+        path.join(workspaceDir, 'outside'),
+        path.join(nestedWorkspaceDir, 'apps/core'),
+      ]),
+    }),
+    expect.objectContaining({
+      workspaceDir: splitWorkspaceDir,
+      lockfileDir: path.join(splitWorkspaceDir, 'apps/core'),
+      modulesDir: path.join(splitWorkspaceDir, 'nested_modules'),
+      projectDirs: [path.join(splitWorkspaceDir, 'apps/core')],
+    }),
+    expect.objectContaining({
+      workspaceDir: settingsOnlyWorkspaceDir,
+      projectDirs: [settingsOnlyWorkspaceDir],
+    }),
+  ]))
+  expect(result.allProjects.map(({ manifest }) => manifest.name)).not.toContain('nested-excluded-app')
+  expect(result.allProjects.map(({ manifest }) => manifest.name)).not.toContain('settings-only-unlisted-app')
+  expect(Object.values(result.selectedProjectsGraph)
+    .map(({ package: project }) => project.manifest.name))
+    .not.toContain('split-invalid-workspace-app')
+  expect(result.skippedWorkspaceDirs).toStrictEqual([
+    { workspaceDir: invalidWorkspaceDir, error: expect.any(Error) },
+  ])
+})
+
+test('all-workspaces uses the effective config of each nested workspace', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const nestedAppDir = path.join(nestedWorkspaceDir, 'apps/app')
+  const nestedModulesDir = path.join(nestedWorkspaceDir, 'custom_modules')
+  const nestedVirtualStoreDir = path.join(nestedWorkspaceDir, 'custom_virtual_store')
+  const nestedFinder: Finder = ({ name }) => name === 'nested-app'
+
+  fs.mkdirSync(nestedAppDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({ name: 'root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\nsharedWorkspaceLockfile: false\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({ name: 'nested-root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedAppDir, 'package.json'), JSON.stringify({ name: 'nested-app', version: '1.0.0' }))
+
+  const resolvedWorkspaceDirs: string[] = []
+  const result = await filterProjectsFromDir(workspaceDir, [], {
+    allWorkspaces: true,
+    prefix: workspaceDir,
+    workspaceDir,
+    resolveWorkspaceConfig: async (rootDir) => {
+      resolvedWorkspaceDirs.push(rootDir)
+      return {
+        lockfileDir: nestedWorkspaceDir,
+        modulesDir: nestedModulesDir,
+        virtualStoreDir: nestedVirtualStoreDir,
+        virtualStoreDirMaxLength: 83,
+        finders: { 'nested-finder': nestedFinder },
+        sharedWorkspaceLockfile: true,
+      }
+    },
+  })
+
+  expect(resolvedWorkspaceDirs).toStrictEqual([nestedWorkspaceDir])
+  expect(result.workspaceProjectContexts).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      workspaceDir: nestedWorkspaceDir,
+      lockfileDir: nestedWorkspaceDir,
+      modulesDir: nestedModulesDir,
+      virtualStoreDir: nestedVirtualStoreDir,
+      virtualStoreDirMaxLength: 83,
+      finders: { 'nested-finder': nestedFinder },
+      projectDirs: expect.arrayContaining([nestedWorkspaceDir, nestedAppDir]),
+    }),
+  ]))
+})
+
+test('all-workspaces resolves independently locked stores against their workspace owner', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const nestedAppDir = path.join(nestedWorkspaceDir, 'apps/app')
+
+  fs.mkdirSync(nestedAppDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({ name: 'root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({ name: 'nested-root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedAppDir, 'package.json'), JSON.stringify({ name: 'nested-app', version: '1.0.0' }))
+
+  const result = await filterProjectsFromDir(workspaceDir, [], {
+    allWorkspaces: true,
+    prefix: workspaceDir,
+    workspaceDir,
+    resolveWorkspaceConfig: async () => ({
+      sharedWorkspaceLockfile: false,
+      modulesDir: 'custom_modules',
+      virtualStoreDir: 'custom_modules/custom-store',
+    }),
+  })
+
+  expect(result.workspaceProjectContexts).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      workspaceDir: nestedWorkspaceDir,
+      lockfileDir: nestedAppDir,
+      projectDirs: [nestedAppDir],
+      modulesDir: path.join(nestedWorkspaceDir, 'custom_modules'),
+      virtualStoreDir: path.join(nestedWorkspaceDir, 'custom_modules/custom-store'),
+    }),
+  ]))
+})
+
+test('all-workspaces preserves an explicit lockfile directory for independently locked workspaces', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const nestedAppDir = path.join(nestedWorkspaceDir, 'apps/app')
+  const nestedLockfileDir = path.join(nestedWorkspaceDir, 'custom-lockfiles')
+
+  fs.mkdirSync(nestedAppDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({ name: 'root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({ name: 'nested-root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedAppDir, 'package.json'), JSON.stringify({ name: 'nested-app', version: '1.0.0' }))
+
+  const result = await filterProjectsFromDir(workspaceDir, [], {
+    allWorkspaces: true,
+    prefix: workspaceDir,
+    workspaceDir,
+    resolveWorkspaceConfig: async () => ({
+      sharedWorkspaceLockfile: false,
+      lockfileDir: 'custom-lockfiles',
+    }),
+  })
+
+  const nestedContexts = result.workspaceProjectContexts?.filter(({ workspaceDir: ownerDir }) =>
+    ownerDir === nestedWorkspaceDir
+  )
+  expect(nestedContexts).toHaveLength(1)
+  expect(nestedContexts).toEqual([
+    expect.objectContaining({
+      workspaceDir: nestedWorkspaceDir,
+      lockfileDir: nestedLockfileDir,
+      projectDirs: expect.arrayContaining([nestedWorkspaceDir, nestedAppDir]),
+    }),
+  ])
+})
+
+test('all-workspaces discovers nested projects using their owner engine configuration', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const nestedAppDir = path.join(nestedWorkspaceDir, 'apps/app')
+
+  fs.mkdirSync(nestedAppDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({ name: 'root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({ name: 'nested-root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(nestedAppDir, 'package.json'), JSON.stringify({
+    name: 'nested-app',
+    version: '1.0.0',
+    engines: { node: '>=99' },
+  }))
+
+  const result = await filterProjectsFromDir(workspaceDir, [], {
+    allWorkspaces: true,
+    engineStrict: true,
+    nodeVersion: '20.0.0',
+    prefix: workspaceDir,
+    workspaceDir,
+    resolveWorkspaceConfig: async () => ({
+      engineStrict: false,
+      nodeVersion: '20.0.0',
+    }),
+  })
+
+  expect(result.allProjects.map(({ manifest }) => manifest.name)).toContain('nested-app')
+  expect(result.skippedWorkspaceDirs).toEqual([])
+})
+
+test('a search root without a workspace manifest does not claim projects owned by nested workspaces', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const nestedProjectDir = path.join(nestedWorkspaceDir, 'packages/app')
+
+  fs.mkdirSync(nestedProjectDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({
+    name: 'requested-root',
+    version: '1.0.0',
+  }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({
+    name: 'nested-root',
+    version: '1.0.0',
+  }))
+  fs.writeFileSync(path.join(nestedProjectDir, 'package.json'), JSON.stringify({
+    name: 'nested-app',
+    version: '1.0.0',
+  }))
+
+  const result = await filterProjectsFromDir(workspaceDir, [], {
+    allWorkspaces: true,
+    prefix: workspaceDir,
+    workspaceDir,
+  })
+
+  expect(result.workspaceProjectContexts).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      workspaceDir,
+      projectDirs: [workspaceDir],
+    }),
+    expect.objectContaining({
+      workspaceDir: nestedWorkspaceDir,
+      projectDirs: expect.arrayContaining([nestedWorkspaceDir, nestedProjectDir]),
+    }),
+  ]))
+  expect(result.workspaceProjectContexts
+    ?.find(({ workspaceDir: owner }) => owner === workspaceDir)
+    ?.projectDirs).not.toContain(nestedProjectDir)
+})
+
+test('all-workspaces preserves filter ownership for projects shared by multiple workspaces', async () => {
+  const workspaceDir = temporaryDirectory()
+  const nestedWorkspaceDir = path.join(workspaceDir, 'nested')
+  const targetDir = path.join(workspaceDir, 'packages/target')
+  const sharedProjectDir = path.join(workspaceDir, 'packages/shared')
+
+  fs.mkdirSync(nestedWorkspaceDir, { recursive: true })
+  fs.mkdirSync(targetDir, { recursive: true })
+  fs.mkdirSync(sharedProjectDir, { recursive: true })
+  fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\nlinkWorkspacePackages: true\n')
+  fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({ name: 'root', version: '1.0.0' }))
+  fs.writeFileSync(path.join(targetDir, 'package.json'), JSON.stringify({
+    name: '@example/target',
+    version: '1.0.0',
+  }))
+  fs.writeFileSync(path.join(sharedProjectDir, 'package.json'), JSON.stringify({
+    name: 'shared-project',
+    version: '1.0.0',
+    dependencies: { '@example/target': '^1.0.0' },
+  }))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'pnpm-workspace.yaml'), [
+    'packages:',
+    '  - .',
+    '  - ../packages/target',
+    '  - ../packages/shared',
+    'linkWorkspacePackages: false',
+    '',
+  ].join('\n'))
+  fs.writeFileSync(path.join(nestedWorkspaceDir, 'package.json'), JSON.stringify({
+    name: 'nested-root',
+    version: '1.0.0',
+  }))
+
+  const result = await filterProjectsFromDir(workspaceDir, [{
+    filter: '...^@example/target',
+    followProdDepsOnly: false,
+  }], {
+    allWorkspaces: true,
+    linkWorkspacePackages: true,
+    prefix: workspaceDir,
+    workspaceDir,
+  })
+
+  expect(Object.values(result.selectedProjectsGraph).map(({ package: project }) => project.manifest.name))
+    .toStrictEqual(['shared-project'])
+  const rootContext = result.workspaceProjectContexts?.find(({ workspaceDir: rootDir }) =>
+    rootDir === workspaceDir
+  )
+  const nestedContext = result.workspaceProjectContexts?.find(({ workspaceDir: rootDir }) =>
+    rootDir === nestedWorkspaceDir
+  )
+  expect(rootContext?.selectedProjectDirs).toContain(sharedProjectDir)
+  expect(nestedContext?.projectDirs).toContain(sharedProjectDir)
+  expect(nestedContext?.selectedProjectDirs).not.toContain(sharedProjectDir)
+})
+
+test.each([false, true])(
+  'all-workspaces follows transitive links across workspace owners with production filtering %s',
+  async (followProdDepsOnly) => {
+    const workspaceDir = temporaryDirectory()
+    const coreDir = path.join(workspaceDir, 'packages/core')
+    const intermediateWorkspaceDir = path.join(workspaceDir, 'intermediate')
+    const intermediateDir = path.join(intermediateWorkspaceDir, 'apps/intermediate')
+    const consumerWorkspaceDir = path.join(workspaceDir, 'consumer')
+    const consumerDir = path.join(consumerWorkspaceDir, 'apps/consumer')
+
+    fs.mkdirSync(coreDir, { recursive: true })
+    fs.mkdirSync(intermediateDir, { recursive: true })
+    fs.mkdirSync(consumerDir, { recursive: true })
+    fs.writeFileSync(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    fs.writeFileSync(path.join(workspaceDir, 'package.json'), JSON.stringify({
+      name: 'root',
+      version: '1.0.0',
+    }))
+    fs.writeFileSync(path.join(coreDir, 'package.json'), JSON.stringify({
+      name: '@example/core',
+      version: '1.0.0',
+    }))
+    fs.writeFileSync(path.join(intermediateWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
+    fs.writeFileSync(path.join(intermediateDir, 'package.json'), JSON.stringify({
+      name: 'intermediate-app',
+      version: '1.0.0',
+      dependencies: { '@example/core': 'file:../../../packages/core' },
+    }))
+    fs.writeFileSync(path.join(consumerWorkspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - apps/*\n')
+    fs.writeFileSync(path.join(consumerDir, 'package.json'), JSON.stringify({
+      name: 'consumer-app',
+      version: '1.0.0',
+      dependencies: { 'intermediate-app': 'file:../../../intermediate/apps/intermediate' },
+    }))
+
+    const result = await filterProjectsFromDir(workspaceDir, [{
+      filter: '...^@example/core',
+      followProdDepsOnly,
+    }], {
+      allWorkspaces: true,
+      prefix: workspaceDir,
+      workspaceDir,
+    })
+
+    expect(Object.values(result.selectedProjectsGraph)
+      .map(({ package: project }) => project.manifest.name))
+      .toEqual(expect.arrayContaining(['intermediate-app', 'consumer-app']))
+    expect(result.workspaceProjectContexts).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        workspaceDir: intermediateWorkspaceDir,
+        selectedProjectDirs: expect.arrayContaining([intermediateDir]),
+      }),
+      expect.objectContaining({
+        workspaceDir: consumerWorkspaceDir,
+        selectedProjectDirs: expect.arrayContaining([consumerDir]),
+      }),
+    ]))
+  }
+)
 
 test('returns prod graph metadata for mixed regular and prod-only filters', async () => {
   const projectADir = '/workspace/project-a' as ProjectRootDir
@@ -163,6 +643,32 @@ const PROJECTS_GRAPH: ProjectGraph<BaseProject> = {
     },
   },
 }
+
+test('reuses cached changed projects when filtering multiple workspace graphs', async () => {
+  const workspaceDir = '/workspace'
+  const changedProjectDir = '/project-2' as ProjectRootDir
+  const changedProjectsCache = new Map<string, Promise<[ProjectRootDir[], ProjectRootDir[]]>>([
+    [
+      JSON.stringify(['cached-revision', workspaceDir]),
+      Promise.resolve<[ProjectRootDir[], ProjectRootDir[]]>([[changedProjectDir], []]),
+    ],
+  ])
+  const selectors = [{ diff: 'cached-revision', includeDependents: true }]
+
+  const selections = await Promise.all([
+    filterWorkspaceProjects(PROJECTS_GRAPH, selectors, { workspaceDir, changedProjectsCache }),
+    filterWorkspaceProjects(PROJECTS_GRAPH, selectors, { workspaceDir, changedProjectsCache }),
+  ])
+
+  for (const { selectedProjectsGraph } of selections) {
+    expect(Object.keys(selectedProjectsGraph)).toEqual(expect.arrayContaining([
+      '/project-2',
+      '/packages/project-1',
+      '/packages/project-0',
+    ]))
+  }
+  expect(changedProjectsCache.size).toBe(1)
+})
 
 test('select only package dependencies (excluding the package itself)', async () => {
   const { selectedProjectsGraph } = await filterWorkspaceProjects(PROJECTS_GRAPH, [

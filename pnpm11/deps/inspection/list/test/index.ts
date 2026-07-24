@@ -1,8 +1,10 @@
 /// <reference path="../../../../__typings__/index.d.ts"/>
+import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import { expect, test } from '@jest/globals'
-import { list, listForPackages } from '@pnpm/deps.inspection.list'
+import { list, listForPackages, whyForPackages } from '@pnpm/deps.inspection.list'
 import { fixtures } from '@pnpm/test-fixtures'
 import chalk from 'chalk'
 
@@ -215,6 +217,36 @@ ${boldHighlighted(`fixture@1.0.0 ${fixture}`)}
 
 test('list with depth -1', async () => {
   expect(await list([fixture], { depth: -1, lockfileDir: fixture, virtualStoreDirMaxLength: 120 })).toBe(`${boldHighlighted(`fixture@1.0.0 ${fixture}`)}`)
+})
+
+test('project-only package listings do not read malformed lockfiles or installed metadata', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-project-only-list-'))
+  const modulesDir = path.join(fixtureDir, 'node_modules')
+
+  try {
+    fs.mkdirSync(modulesDir, { recursive: true })
+    fs.writeFileSync(path.join(fixtureDir, 'package.json'), JSON.stringify({
+      name: 'project-only',
+      version: '1.0.0',
+    }))
+    fs.writeFileSync(path.join(fixtureDir, 'pnpm-lock.yaml'), 'invalid: [\n')
+    fs.writeFileSync(path.join(modulesDir, '.modules.yaml'), 'invalid: [\n')
+
+    const output = await listForPackages(['does-not-exist'], [fixtureDir], {
+      depth: -1,
+      lockfileDir: fixtureDir,
+      reportAs: 'json',
+      virtualStoreDirMaxLength: 120,
+    })
+
+    expect(JSON.parse(output)).toMatchObject([{
+      name: 'project-only',
+      version: '1.0.0',
+      path: fixtureDir,
+    }])
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
 })
 
 test('list with depth 1 and selected packages', async () => {
@@ -1124,4 +1156,355 @@ test('renderParseable search long: shared dep across packages is not duplicated'
   expect(lines).toContain('/workspace/packages/pkg-a:pkg-a@1.0.0')
   expect(lines).toContain('/workspace/packages/pkg-b:pkg-b@1.0.0')
   expect(lines.filter((l) => l.startsWith('/workspace/packages/shared'))).toHaveLength(1)
+})
+
+test('whyForPackages searches linked workspace importers only when explicitly enabled', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-linked-importer-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const analyticsDir = path.join(lockfileDir, 'packages/analytics')
+
+  try {
+    fs.mkdirSync(analyticsDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/analytics': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(analyticsDir, 'package.json'), JSON.stringify({
+      name: '@example/analytics',
+      version: '2.0.0',
+    }))
+    fs.writeFileSync(path.join(lockfileDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/analytics':",
+      '        specifier: workspace:*',
+      '        version: link:packages/analytics',
+      '  packages/analytics: {}',
+      '',
+    ].join('\n'))
+    const installedVirtualStoreDir = path.join(lockfileDir, 'node_modules', '.pnpm')
+    fs.mkdirSync(installedVirtualStoreDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'node_modules', '.modules.yaml'), 'invalid: [\n')
+    fs.writeFileSync(path.join(installedVirtualStoreDir, 'lock.yaml'), 'invalid: [\n')
+
+    const options = {
+      lockfileDir,
+      checkWantedLockfileOnly: true,
+      reportAs: 'json' as const,
+    }
+
+    const ordinary = await whyForPackages(['@example/analytics'], [lockfileDir], options)
+    expect(JSON.parse(ordinary)).toEqual([])
+
+    const allWorkspaces = await whyForPackages(['@example/analytics'], [lockfileDir], {
+      ...options,
+      includeLinkedWorkspaceImporters: true,
+    })
+    expect(JSON.parse(allWorkspaces)).toMatchObject([{
+      name: '@example/analytics',
+      version: '2.0.0',
+      path: analyticsDir,
+      dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+    }])
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('whyForPackages reads the current lockfile from a configured custom virtual store', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-custom-modules-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const analyticsDir = path.join(lockfileDir, 'packages/analytics')
+  const modulesDir = path.join(fixtureDir, 'custom_modules')
+  const virtualStoreDir = path.join(fixtureDir, 'custom_virtual_store')
+
+  try {
+    fs.mkdirSync(analyticsDir, { recursive: true })
+    fs.mkdirSync(virtualStoreDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/analytics': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(analyticsDir, 'package.json'), JSON.stringify({
+      name: '@example/analytics',
+      version: '2.0.0',
+    }))
+    fs.writeFileSync(path.join(virtualStoreDir, 'lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/analytics':",
+      '        specifier: workspace:*',
+      '        version: link:packages/analytics',
+      '  packages/analytics: {}',
+      '',
+    ].join('\n'))
+
+    const output = await whyForPackages(['@example/analytics'], [lockfileDir], {
+      lockfileDir,
+      modulesDir,
+      virtualStoreDir,
+      includeLinkedWorkspaceImporters: true,
+      reportAs: 'json',
+    })
+
+    expect(JSON.parse(output)).toMatchObject([{
+      name: '@example/analytics',
+      version: '2.0.0',
+      path: analyticsDir,
+      dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+    }])
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('whyForPackages prefers the installed virtual store over changed workspace configuration', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-recorded-virtual-store-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const analyticsDir = path.join(lockfileDir, 'packages/analytics')
+  const modulesDir = path.join(lockfileDir, 'node_modules')
+  const recordedVirtualStoreDir = path.join(lockfileDir, 'recorded-virtual-store')
+
+  try {
+    fs.mkdirSync(analyticsDir, { recursive: true })
+    fs.mkdirSync(modulesDir, { recursive: true })
+    fs.mkdirSync(recordedVirtualStoreDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/analytics': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(analyticsDir, 'package.json'), JSON.stringify({
+      name: '@example/analytics',
+      version: '2.0.0',
+    }))
+    fs.writeFileSync(path.join(modulesDir, '.modules.yaml'), 'virtualStoreDir: ../recorded-virtual-store\n')
+    fs.writeFileSync(path.join(recordedVirtualStoreDir, 'lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/analytics':",
+      '        specifier: workspace:*',
+      '        version: link:packages/analytics',
+      '  packages/analytics: {}',
+      '',
+    ].join('\n'))
+
+    const output = await whyForPackages(['@example/analytics'], [lockfileDir], {
+      lockfileDir,
+      virtualStoreDir: path.join(lockfileDir, 'changed-configured-store'),
+      includeLinkedWorkspaceImporters: true,
+      allowedWorkspaceProjectDirs: [lockfileDir, analyticsDir],
+      reportAs: 'json',
+    })
+
+    expect(JSON.parse(output)).toMatchObject([{
+      name: '@example/analytics',
+      version: '2.0.0',
+      path: analyticsDir,
+      dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+    }])
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('whyForPackages resolves external linked importers declared in the owner lockfile', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-external-importer-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const analyticsDir = path.join(fixtureDir, 'analytics')
+
+  try {
+    fs.mkdirSync(lockfileDir, { recursive: true })
+    fs.mkdirSync(analyticsDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/analytics': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(analyticsDir, 'package.json'), JSON.stringify({
+      name: '@example/analytics',
+      version: '2.0.0',
+    }))
+    fs.writeFileSync(path.join(lockfileDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/analytics':",
+      '        specifier: workspace:*',
+      '        version: link:../analytics',
+      '  ../analytics: {}',
+      '',
+    ].join('\n'))
+
+    const output = await whyForPackages(['@example/analytics'], [lockfileDir], {
+      lockfileDir,
+      checkWantedLockfileOnly: true,
+      includeLinkedWorkspaceImporters: true,
+      allowedWorkspaceProjectDirs: [analyticsDir],
+      reportAs: 'json',
+    })
+
+    expect(JSON.parse(output)).toMatchObject([{
+      name: '@example/analytics',
+      version: '2.0.0',
+      path: analyticsDir,
+      dependents: [{ name: 'consumer', version: '1.0.0', depField: 'dependencies' }],
+    }])
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('whyForPackages rejects external importers not owned by a discovered workspace', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-untrusted-importer-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const privateProjectDir = path.join(fixtureDir, 'private-project')
+  const observedManifests: string[] = []
+
+  try {
+    fs.mkdirSync(lockfileDir, { recursive: true })
+    fs.mkdirSync(privateProjectDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/private': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(privateProjectDir, 'package.json'), JSON.stringify({
+      name: '@example/private',
+      version: '9.0.0',
+      dependencies: { '@example/transitive-secret': '1.0.0' },
+    }))
+    fs.writeFileSync(path.join(lockfileDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/private':",
+      '        specifier: workspace:*',
+      '        version: link:../private-project',
+      '  ../private-project:',
+      '    dependencies:',
+      "      '@example/transitive-secret':",
+      '        specifier: 1.0.0',
+      '        version: 1.0.0',
+      'packages:',
+      "  '@example/transitive-secret@1.0.0':",
+      '    resolution: {integrity: sha512-lOLfrmtpmkreuw+9G/zcKnfJGnOPqBvvZqYOaklGJHfyEcEmuItDJee2bDIA9hRK8j0MiYbU5yHEMh0GKG/Ig==}',
+      'snapshots:',
+      "  '@example/transitive-secret@1.0.0': {}",
+      '',
+    ].join('\n'))
+
+    const options = {
+      lockfileDir,
+      checkWantedLockfileOnly: true,
+      includeLinkedWorkspaceImporters: true,
+      allowedWorkspaceProjectDirs: [lockfileDir],
+      reportAs: 'json' as const,
+    }
+
+    const outputs = await Promise.all(
+      ['@example/private', '@example/transitive-secret']
+        .map((target) => whyForPackages([target], [lockfileDir], options))
+    )
+    for (const output of outputs) {
+      expect(JSON.parse(output)).toStrictEqual([])
+    }
+
+    const output = await whyForPackages([], [lockfileDir], {
+      ...options,
+      finders: [({ name, readManifest }) => {
+        observedManifests.push(readManifest().name ?? name)
+        return true
+      }],
+    })
+
+    expect(JSON.parse(output)).toStrictEqual([])
+    expect(observedManifests).not.toContain('@example/private')
+    expect(observedManifests).not.toContain('@example/transitive-secret')
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('whyForPackages rejects internal importer symlinks to undiscovered projects', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-why-symlinked-importer-'))
+  const lockfileDir = path.join(fixtureDir, 'workspace')
+  const privateProjectDir = path.join(fixtureDir, 'private-project')
+  const observedManifests: string[] = []
+
+  try {
+    fs.mkdirSync(lockfileDir, { recursive: true })
+    fs.mkdirSync(privateProjectDir, { recursive: true })
+    fs.writeFileSync(path.join(lockfileDir, 'package.json'), JSON.stringify({
+      name: 'consumer',
+      version: '1.0.0',
+      dependencies: { '@example/private': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(privateProjectDir, 'package.json'), JSON.stringify({
+      name: '@example/private',
+      version: '9.0.0',
+      dependencies: { '@example/transitive-secret': '1.0.0' },
+    }))
+    fs.symlinkSync(privateProjectDir, path.join(lockfileDir, 'private-link'), 'junction')
+    fs.writeFileSync(path.join(lockfileDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/private':",
+      '        specifier: workspace:*',
+      '        version: link:private-link',
+      '  private-link:',
+      '    dependencies:',
+      "      '@example/transitive-secret':",
+      '        specifier: 1.0.0',
+      '        version: 1.0.0',
+      'packages:',
+      "  '@example/transitive-secret@1.0.0':",
+      '    resolution: {integrity: sha512-lOLfrmtpmkreuw+9G/zcKnfJGnOPqBvvZqYOaklGJHfyEcEmuItDJee2bDIA9hRK8j0MiYbU5yHEMh0GKG/Ig==}',
+      'snapshots:',
+      "  '@example/transitive-secret@1.0.0': {}",
+      '',
+    ].join('\n'))
+
+    const options = {
+      lockfileDir,
+      checkWantedLockfileOnly: true,
+      includeLinkedWorkspaceImporters: true,
+      allowedWorkspaceProjectDirs: [lockfileDir],
+      reportAs: 'json' as const,
+    }
+
+    const outputs = await Promise.all(
+      ['@example/private', '@example/transitive-secret']
+        .map((target) => whyForPackages([target], [lockfileDir], options))
+    )
+    for (const output of outputs) {
+      expect(JSON.parse(output)).toStrictEqual([])
+    }
+
+    const output = await whyForPackages([], [lockfileDir], {
+      ...options,
+      finders: [({ name, readManifest }) => {
+        observedManifests.push(readManifest().name ?? name)
+        return true
+      }],
+    })
+
+    expect(JSON.parse(output)).toStrictEqual([])
+    expect(observedManifests).not.toContain('@example/private')
+    expect(observedManifests).not.toContain('@example/transitive-secret')
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
 })

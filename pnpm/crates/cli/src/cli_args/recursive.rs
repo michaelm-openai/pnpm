@@ -11,11 +11,15 @@ use derive_more::{Display, Error};
 use indexmap::IndexMap;
 use miette::{Context, Diagnostic, IntoDiagnostic};
 use pacquet_config::{Config, LinkWorkspacePackages};
+use pacquet_default_reporter::DefaultReporter;
+use pacquet_fs::lexical_normalize;
+use pacquet_lockfile::LoadLockfileError;
 use pacquet_package_manager::{GraphSequencerResult, graph_sequencer};
 use pacquet_package_manifest::DependencyGroup;
+use pacquet_reporter::{LogEvent, LogLevel, NdjsonReporter, PnpmLog, SilentReporter};
 use pacquet_workspace::{
-    FindWorkspaceProjectsOpts, Project, find_workspace_projects, read_workspace_manifest,
-    workspace_package_patterns,
+    FindWorkspaceProjectsOpts, Project, find_workspace_projects, find_workspace_roots,
+    read_workspace_manifest, workspace_package_patterns,
 };
 use pacquet_workspace_projects_filter::{
     FilterWorkspaceProjectsOptions, ProjectSelector, filter_workspace_projects,
@@ -27,8 +31,12 @@ use pacquet_workspace_projects_graph::{
 use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
+    fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
 };
+
+use super::reporter::ReporterType;
 
 /// `Cannot find package {resume_from}` — raised by both recursive `run`
 /// and recursive `exec` when `--resume-from` names a package that is not
@@ -246,6 +254,290 @@ pub fn discover_workspace_projects(
     Ok((projects, patterns))
 }
 
+pub struct WorkspaceQueryContext {
+    pub workspace_dir: PathBuf,
+    pub config: Config,
+    pub projects: Vec<Project>,
+    configured_lockfile_dir: Option<PathBuf>,
+    project_roots: HashSet<PathBuf>,
+}
+
+pub struct WorkspaceQueryOptions<'a> {
+    pub load_config: &'a (dyn Fn(&Path) -> miette::Result<Config> + Sync),
+    pub emit: fn(&LogEvent),
+    pub reporter: ReporterType,
+}
+
+impl WorkspaceQueryContext {
+    pub fn contains_project(&self, project_dir: &Path) -> bool {
+        self.project_roots.contains(&lexical_normalize(project_dir))
+    }
+
+    pub fn lockfile_dir<'a>(&'a self, project_dir: &'a Path) -> &'a Path {
+        self.configured_lockfile_dir.as_deref().unwrap_or_else(|| {
+            if self.config.shared_workspace_lockfile { &self.workspace_dir } else { project_dir }
+        })
+    }
+
+    pub fn config_for_lockfile(&self, lockfile_dir: &Path) -> Config {
+        let mut config = self.config.clone();
+        if !config.shared_workspace_lockfile && !config.explicit_settings.contains_key("modulesDir")
+        {
+            config.modules_dir = lockfile_dir.join("node_modules");
+        }
+        if !config.explicit_settings.contains_key("virtualStoreDir") {
+            config.virtual_store_dir = config.modules_dir.join(".pnpm");
+        }
+        config
+    }
+}
+
+/// Discover each workspace with its own package resolution and lockfile context.
+pub async fn discover_all_workspace_projects(
+    workspace_root: &Path,
+    base_config: &Config,
+    options: &WorkspaceQueryOptions<'_>,
+) -> miette::Result<Vec<WorkspaceQueryContext>> {
+    let workspace_roots = find_workspace_roots(workspace_root)
+        .into_diagnostic()
+        .wrap_err("finding nested pnpm workspaces")?;
+    let mut contexts = Vec::with_capacity(workspace_roots.len());
+
+    for root in workspace_roots {
+        let workspace_projects = match discover_query_workspace_projects(&root) {
+            Ok(projects) => projects,
+            Err(error) if root != workspace_root => {
+                warn_invalid_workspace(options, &root, &error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+
+        let (mut config, configured_lockfile_dir) = match (|| {
+            let mut config = if root == workspace_root {
+                base_config.clone()
+            } else {
+                (options.load_config)(&root)?
+            };
+            let npmrc_settings = workspace_npmrc_settings(&root)?;
+
+            if root != workspace_root
+                && !config.explicit_settings.contains_key("sharedWorkspaceLockfile")
+                && let Some(shared_workspace_lockfile) = npmrc_settings.shared_workspace_lockfile
+            {
+                config.shared_workspace_lockfile = shared_workspace_lockfile;
+            }
+
+            let configured_lockfile_dir = config
+                .explicit_settings
+                .get("lockfileDir")
+                .and_then(serde_json::Value::as_str)
+                .map(PathBuf::from)
+                .or(npmrc_settings.lockfile_dir)
+                .map(|dir| if dir.is_absolute() { dir } else { root.join(dir) });
+
+            Ok::<_, miette::Report>((config, configured_lockfile_dir))
+        })() {
+            Ok(result) => result,
+            Err(error) if root != workspace_root => {
+                warn_invalid_workspace(options, &root, &error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let hook_root = root.clone();
+        let hooks = match options.reporter {
+            ReporterType::Default | ReporterType::AppendOnly => {
+                crate::config_deps::run_update_config_hooks::<DefaultReporter>(
+                    &mut config,
+                    &hook_root,
+                )
+                .await
+            }
+            ReporterType::Ndjson => {
+                crate::config_deps::run_update_config_hooks::<NdjsonReporter>(
+                    &mut config,
+                    &hook_root,
+                )
+                .await
+            }
+            ReporterType::Silent => {
+                crate::config_deps::run_update_config_hooks::<SilentReporter>(
+                    &mut config,
+                    &hook_root,
+                )
+                .await
+            }
+        };
+        match hooks {
+            Ok(()) => {}
+            Err(error) if root != workspace_root => {
+                warn_invalid_workspace(options, &root, &error);
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+        let project_roots =
+            workspace_projects.iter().map(|project| lexical_normalize(&project.root_dir)).collect();
+
+        contexts.push(WorkspaceQueryContext {
+            workspace_dir: root,
+            config,
+            projects: workspace_projects,
+            configured_lockfile_dir,
+            project_roots,
+        });
+    }
+
+    bridge_workspace_projects(&mut contexts);
+
+    Ok(contexts)
+}
+
+fn discover_query_workspace_projects(workspace_root: &Path) -> miette::Result<Vec<Project>> {
+    let patterns = read_workspace_manifest(workspace_root)
+        .into_diagnostic()
+        .wrap_err("reading pnpm-workspace.yaml")?
+        .map_or_else(|| vec![".".to_string()], |manifest| workspace_package_patterns(&manifest));
+
+    find_workspace_projects(workspace_root, &FindWorkspaceProjectsOpts { patterns: Some(patterns) })
+        .wrap_err("finding workspace projects")
+}
+
+#[derive(Default)]
+struct WorkspaceNpmrcSettings {
+    shared_workspace_lockfile: Option<bool>,
+    lockfile_dir: Option<PathBuf>,
+}
+
+fn workspace_npmrc_settings(workspace_dir: &Path) -> miette::Result<WorkspaceNpmrcSettings> {
+    let path = workspace_dir.join(".npmrc");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(WorkspaceNpmrcSettings::default());
+        }
+        Err(error) => {
+            return Err(error)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("reading {}", path.display()));
+        }
+    };
+
+    let mut settings = WorkspaceNpmrcSettings::default();
+
+    for line in text.lines().rev() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key.trim() {
+            "shared-workspace-lockfile" if settings.shared_workspace_lockfile.is_none() => {
+                settings.shared_workspace_lockfile =
+                    Some(value.trim().parse::<bool>().into_diagnostic().wrap_err_with(|| {
+                        format!("parsing shared-workspace-lockfile in {}", path.display())
+                    })?);
+            }
+            "lockfile-dir" if settings.lockfile_dir.is_none() => {
+                settings.lockfile_dir = Some(PathBuf::from(value.trim()));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(settings)
+}
+
+fn warn_invalid_workspace(
+    options: &WorkspaceQueryOptions<'_>,
+    root: &Path,
+    error: &miette::Report,
+) {
+    (options.emit)(&LogEvent::Pnpm(PnpmLog {
+        level: LogLevel::Warn,
+        message: format!("Skipping invalid nested pnpm workspace: {error}"),
+        prefix: root.to_string_lossy().into_owned(),
+    }));
+}
+
+pub(crate) fn skip_incompatible_workspace_lockfile(
+    options: &WorkspaceQueryOptions<'_>,
+    workspace_root: &Path,
+    workspace_dir: &Path,
+    error: &miette::Report,
+) -> bool {
+    if workspace_dir == workspace_root {
+        return false;
+    }
+
+    let incompatible = error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<LoadLockfileError>(),
+            Some(LoadLockfileError::ParseYaml { reason, .. })
+                if reason.contains("lockfileVersion") && reason.contains("incompatible"),
+        )
+    });
+    if !incompatible {
+        return false;
+    }
+
+    warn_invalid_workspace(options, workspace_dir, error);
+    true
+}
+
+fn bridge_workspace_projects(contexts: &mut [WorkspaceQueryContext]) {
+    let mut projects_by_root: HashMap<PathBuf, Project> = HashMap::new();
+    for context in contexts.iter() {
+        for project in &context.projects {
+            let root = lexical_normalize(&project.root_dir);
+            projects_by_root.entry(root).or_insert_with(|| Project {
+                root_dir: project.root_dir.clone(),
+                manifest: project.manifest.clone(),
+            });
+        }
+    }
+
+    for context in contexts {
+        let mut known_roots = context.project_roots.clone();
+        let mut index = 0;
+        while index < context.projects.len() {
+            let project = &context.projects[index];
+            let bridged_roots: Vec<PathBuf> = project
+                .manifest
+                .dependencies([
+                    DependencyGroup::Prod,
+                    DependencyGroup::Dev,
+                    DependencyGroup::Optional,
+                    DependencyGroup::Peer,
+                ])
+                .filter_map(|(_, specifier)| directory_dependency(&project.root_dir, specifier))
+                .filter(|root| projects_by_root.contains_key(root))
+                .collect();
+
+            for root in bridged_roots {
+                if known_roots.insert(root.clone())
+                    && let Some(project) = projects_by_root.get(&root)
+                {
+                    context.projects.push(Project {
+                        root_dir: project.root_dir.clone(),
+                        manifest: project.manifest.clone(),
+                    });
+                }
+            }
+            index += 1;
+        }
+    }
+}
+
+fn directory_dependency(project_dir: &Path, specifier: &str) -> Option<PathBuf> {
+    let path = specifier.strip_prefix("file:").or_else(|| specifier.strip_prefix("link:"))?;
+    let dependency_dir = lexical_normalize(&project_dir.join(path));
+    dependency_dir.is_dir().then_some(dependency_dir)
+}
+
 /// The `--filter`-selected workspace projects plus the graphs the sort
 /// resolves order through. `selected` is what the recursive command runs.
 /// `all` is the full workspace graph, used to resolve edges that pass
@@ -287,6 +579,29 @@ pub fn select_recursive_projects<'a>(
     prefix: &Path,
     auto_exclude_root: AutoExcludeRoot<'_>,
 ) -> miette::Result<RecursiveSelection<'a>> {
+    select_workspace_projects(projects, config, prefix, auto_exclude_root, None)
+}
+
+pub fn select_all_workspace_projects<'a>(
+    context: &'a WorkspaceQueryContext,
+    prefix: &Path,
+) -> miette::Result<RecursiveSelection<'a>> {
+    select_workspace_projects(
+        &context.projects,
+        &context.config,
+        prefix,
+        AutoExcludeRoot::Disabled,
+        Some(&context.project_roots),
+    )
+}
+
+fn select_workspace_projects<'a>(
+    projects: &'a [Project],
+    config: &Config,
+    prefix: &Path,
+    auto_exclude_root: AutoExcludeRoot<'_>,
+    workspace_project_roots: Option<&HashSet<PathBuf>>,
+) -> miette::Result<RecursiveSelection<'a>> {
     // The filter graphs are built with the configured `link-workspace-packages`
     // policy. Under the default `link-workspace-packages: false` a bare-semver
     // range naming a sibling is not a workspace edge, so it drives neither
@@ -296,7 +611,7 @@ pub fn select_recursive_projects<'a>(
         link_workspace_packages: Some(config.link_workspace_packages != LinkWorkspacePackages::Off),
         ..CreateProjectsGraphOptions::default()
     };
-    let all = build_graph(projects, graph_options);
+    let all = build_graph(projects, graph_options, workspace_project_roots);
 
     // The main-dispatch `!{<workspace-root>}` selector for `run` / `exec` drops
     // the workspace root from an unfiltered or all-exclusion selection. It
@@ -326,6 +641,7 @@ pub fn select_recursive_projects<'a>(
         Some(build_graph(
             projects,
             CreateProjectsGraphOptions { ignore_dev_deps: true, ..graph_options },
+            workspace_project_roots,
         ))
     };
 
@@ -395,12 +711,23 @@ pub fn select_recursive_projects<'a>(
 }
 
 /// Build the workspace [`ProjectGraph`] from `projects` under `options`.
-fn build_graph(
-    projects: &[Project],
+fn build_graph<'a>(
+    projects: &'a [Project],
     options: CreateProjectsGraphOptions,
-) -> ProjectGraph<GraphPkg<'_>> {
-    create_projects_graph(projects.iter().map(|project| GraphPkg { project }).collect(), &options)
-        .graph
+    workspace_project_roots: Option<&HashSet<PathBuf>>,
+) -> ProjectGraph<GraphPkg<'a>> {
+    create_projects_graph(
+        projects
+            .iter()
+            .map(|project| GraphPkg {
+                project,
+                workspace_member: workspace_project_roots
+                    .is_none_or(|roots| roots.contains(&lexical_normalize(&project.root_dir))),
+            })
+            .collect(),
+        &options,
+    )
+    .graph
 }
 
 /// Apply one group of selectors (regular or `--filter-prod`) against the
@@ -503,6 +830,7 @@ fn is_root_only_patterns(patterns: &[String]) -> bool {
 #[derive(Clone, Copy)]
 pub struct GraphPkg<'a> {
     pub project: &'a Project,
+    workspace_member: bool,
 }
 
 impl BaseProject for GraphPkg<'_> {
@@ -518,6 +846,10 @@ impl BaseProject for GraphPkg<'_> {
 impl GraphProject for GraphPkg<'_> {
     fn manifest_version(&self) -> Option<&str> {
         self.project.manifest.value().get("version").and_then(|version| version.as_str())
+    }
+
+    fn is_workspace_member(&self) -> bool {
+        self.workspace_member
     }
 
     fn merged_dependencies(&self, ignore_dev_deps: bool) -> Vec<(String, String)> {

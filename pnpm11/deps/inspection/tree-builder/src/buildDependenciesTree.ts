@@ -1,8 +1,9 @@
+import fs from 'node:fs'
 import path from 'node:path'
 
 import { normalizeRegistries } from '@pnpm/config.normalize-registries'
 import { readModulesDir } from '@pnpm/fs.read-modules-dir'
-import { readModulesManifest } from '@pnpm/installing.modules-yaml'
+import { type Modules, readModulesManifest } from '@pnpm/installing.modules-yaml'
 import { detectDepTypes } from '@pnpm/lockfile.detect-dep-types'
 import {
   getLockfileImporterId,
@@ -35,6 +36,59 @@ export interface DependenciesTree {
   unsavedDependencies?: DependencyNode[]
 }
 
+export async function readInspectionModules (opts: {
+  lockfileDir: string
+  modulesDir?: string
+  virtualStoreDir?: string
+}): Promise<{
+  modules: Modules | null
+  modulesDir: string
+  virtualStoreDir: string
+}> {
+  const modulesDir = await realpathMissing(pathAbsolute(opts.modulesDir ?? 'node_modules', opts.lockfileDir))
+  const modules = await readModulesManifest(modulesDir)
+
+  return {
+    modules,
+    modulesDir,
+    virtualStoreDir: modules?.virtualStoreDir ?? (opts.virtualStoreDir == null
+      ? path.join(modulesDir, '.pnpm')
+      : path.resolve(opts.lockfileDir, opts.virtualStoreDir)),
+  }
+}
+
+export function filterWorkspaceImporters (
+  lockfile: LockfileObject,
+  opts: {
+    lockfileDir: string
+    allowedWorkspaceProjectDirs?: readonly string[]
+  }
+): LockfileObject {
+  if (opts.allowedWorkspaceProjectDirs == null) return lockfile
+
+  const allowedWorkspaceProjectDirs = new Set(
+    opts.allowedWorkspaceProjectDirs.flatMap((projectDir) => {
+      try {
+        return [fs.realpathSync.native(projectDir)]
+      } catch {
+        return []
+      }
+    })
+  )
+  const importers: LockfileObject['importers'] = Object.fromEntries(
+    Object.entries(lockfile.importers).filter(([importerId]) => {
+      const importerDir = path.resolve(opts.lockfileDir, importerId)
+      try {
+        return allowedWorkspaceProjectDirs.has(fs.realpathSync.native(importerDir))
+      } catch {
+        return false
+      }
+    })
+  )
+
+  return { ...lockfile, importers }
+}
+
 export async function buildDependenciesTree (
   projectPaths: string[] | undefined,
   maybeOpts: {
@@ -47,7 +101,9 @@ export async function buildDependenciesTree (
     showDedupedSearchMatches?: boolean
     lockfileDir: string
     checkWantedLockfileOnly?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
     modulesDir?: string
+    virtualStoreDir?: string
     virtualStoreDirMaxLength: number
   }
 ): Promise<{ [projectDir: string]: DependenciesTree }> {
@@ -55,14 +111,26 @@ export async function buildDependenciesTree (
     throw new TypeError('opts.lockfileDir is required')
   }
   const modulesDir = await realpathMissing(pathAbsolute(maybeOpts.modulesDir ?? 'node_modules', maybeOpts.lockfileDir))
-  const modules = await readModulesManifest(modulesDir)
+  const modules = maybeOpts.checkWantedLockfileOnly
+    ? null
+    : await readModulesManifest(modulesDir)
   const registries = normalizeRegistries({
     ...maybeOpts?.registries,
     ...modules?.registries,
   })
-  const internalPnpmDir = path.join(modulesDir, '.pnpm')
-  const currentLockfile = await readCurrentLockfile(internalPnpmDir, { ignoreIncompatible: false })
-  const wantedLockfile = await readWantedLockfile(maybeOpts.lockfileDir, { ignoreIncompatible: false })
+  const virtualStoreDir = modules?.virtualStoreDir ?? (maybeOpts.virtualStoreDir == null
+    ? path.join(modulesDir, '.pnpm')
+    : path.resolve(maybeOpts.lockfileDir, maybeOpts.virtualStoreDir))
+  const currentLockfile = maybeOpts.checkWantedLockfileOnly
+    ? null
+    : await readCurrentLockfile(virtualStoreDir, { ignoreIncompatible: false })
+  const unfilteredWantedLockfile = await readWantedLockfile(maybeOpts.lockfileDir, { ignoreIncompatible: false })
+  const wantedLockfile = unfilteredWantedLockfile == null
+    ? null
+    : filterWorkspaceImporters(unfilteredWantedLockfile, {
+      lockfileDir: maybeOpts.lockfileDir,
+      allowedWorkspaceProjectDirs: maybeOpts.allowedWorkspaceProjectDirs,
+    })
   if (projectPaths == null) {
     projectPaths = Object.keys(wantedLockfile?.importers ?? {})
       .map((id) => path.join(maybeOpts.lockfileDir, id))
@@ -70,7 +138,12 @@ export async function buildDependenciesTree (
 
   const result = {} as { [projectDir: string]: DependenciesTree }
 
-  const lockfileToUse = maybeOpts.checkWantedLockfileOnly ? wantedLockfile : (currentLockfile ?? wantedLockfile)
+  const lockfileToUse = currentLockfile == null
+    ? wantedLockfile
+    : filterWorkspaceImporters(currentLockfile, {
+      lockfileDir: maybeOpts.lockfileDir,
+      allowedWorkspaceProjectDirs: maybeOpts.allowedWorkspaceProjectDirs,
+    })
 
   if (!lockfileToUse) {
     for (const projectPath of projectPaths) {
@@ -99,7 +172,7 @@ export async function buildDependenciesTree (
     storeDir,
     storeIndex,
     modulesDir,
-    virtualStoreDir: modules?.virtualStoreDir,
+    virtualStoreDir,
     virtualStoreDirMaxLength: modules?.virtualStoreDirMaxLength ?? maybeOpts.virtualStoreDirMaxLength,
   }
   // Build the dependency graph ONCE for all importers and share a single
@@ -116,6 +189,8 @@ export async function buildDependenciesTree (
     importers: lockfileToUse.importers,
     include: opts.include,
     lockfileDir: opts.lockfileDir,
+    skipUnauthorizedLinkedImporters: maybeOpts.allowedWorkspaceProjectDirs != null &&
+      maybeOpts.search != null,
     onlyProjects: opts.onlyProjects,
   })
   const sharedMaterializationCache: MaterializationCache = new Map()

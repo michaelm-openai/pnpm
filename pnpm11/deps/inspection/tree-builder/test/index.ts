@@ -1,5 +1,6 @@
 /// <reference path="../../../../__typings__/index.d.ts"/>
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 
 import { expect, test } from '@jest/globals'
@@ -21,6 +22,212 @@ const fixtureMonorepo = path.join(import.meta.dirname, '..', 'fixtureMonorepo')
 const withAliasedDepFixture = f.find('with-aliased-dep')
 const workspaceWithNestedWorkspaceDeps = f.find('workspace-with-nested-workspace-deps')
 const customModulesDirFixture = f.find('custom-modules-dir')
+
+test('reads the current lockfile from a configured custom virtual store', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-custom-virtual-store-'))
+  const projectDir = path.join(fixtureDir, 'project')
+  const virtualStoreDir = path.join(fixtureDir, 'custom_virtual_store')
+
+  try {
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.mkdirSync(virtualStoreDir, { recursive: true })
+    fs.copyFileSync(path.join(generalFixture, 'package.json'), path.join(projectDir, 'package.json'))
+    fs.copyFileSync(path.join(generalFixture, 'pnpm-lock.yaml'), path.join(virtualStoreDir, 'lock.yaml'))
+
+    const tree = await buildDependenciesTree([projectDir], {
+      depth: 0,
+      lockfileDir: projectDir,
+      virtualStoreDir,
+      virtualStoreDirMaxLength,
+    })
+
+    expect(tree[projectDir].dependencies).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        name: 'minimatch',
+        path: path.join(virtualStoreDir, 'minimatch@3.0.4', 'node_modules', 'minimatch'),
+      }),
+    ]))
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('lockfile-only trees do not parse malformed current lockfiles', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-wanted-lockfile-only-'))
+  const projectDir = path.join(fixtureDir, 'project')
+  const modulesDir = path.join(projectDir, 'node_modules')
+  const virtualStoreDir = path.join(fixtureDir, 'custom_virtual_store')
+
+  try {
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.mkdirSync(modulesDir, { recursive: true })
+    fs.mkdirSync(virtualStoreDir, { recursive: true })
+    fs.copyFileSync(path.join(generalFixture, 'package.json'), path.join(projectDir, 'package.json'))
+    fs.copyFileSync(path.join(generalFixture, 'pnpm-lock.yaml'), path.join(projectDir, 'pnpm-lock.yaml'))
+    fs.writeFileSync(path.join(modulesDir, '.modules.yaml'), 'invalid: [\n')
+    fs.writeFileSync(path.join(virtualStoreDir, 'lock.yaml'), 'invalid: [\n')
+
+    const tree = await buildDependenciesTree([projectDir], {
+      checkWantedLockfileOnly: true,
+      depth: 0,
+      lockfileDir: projectDir,
+      virtualStoreDir,
+      virtualStoreDirMaxLength,
+    })
+
+    expect(tree[projectDir].dependencies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'minimatch', version: '3.0.4' }),
+    ]))
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('all-workspace trees do not traverse or select unauthorized external importers', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-authorized-importers-'))
+  const projectDir = path.join(fixtureDir, 'workspace')
+  const privateProjectDir = path.join(fixtureDir, 'private-project')
+
+  try {
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.mkdirSync(privateProjectDir, { recursive: true })
+    fs.writeFileSync(path.join(projectDir, 'package.json'), JSON.stringify({
+      name: 'workspace-project',
+      version: '1.0.0',
+      dependencies: { '@example/private': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(privateProjectDir, 'package.json'), JSON.stringify({
+      name: '@example/private',
+      version: '9.0.0',
+      dependencies: { '@example/transitive-secret': '1.0.0' },
+    }))
+    fs.writeFileSync(path.join(projectDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/private':",
+      '        specifier: workspace:*',
+      '        version: link:../private-project',
+      '  ../private-project:',
+      '    dependencies:',
+      "      '@example/transitive-secret':",
+      '        specifier: 1.0.0',
+      '        version: 1.0.0',
+      'packages:',
+      "  '@example/transitive-secret@1.0.0':",
+      '    resolution: {integrity: sha512-lOLfrmtpmkreuw+9G/zcKnfJGnOPqBvvZqYOaklGJHfyEcEmuItDJee2bDIA9hRK8j0MiYbU5yHEMh0GKG/Ig==}',
+      'snapshots:',
+      "  '@example/transitive-secret@1.0.0': {}",
+      '',
+    ].join('\n'))
+
+    const opts = {
+      allowedWorkspaceProjectDirs: [projectDir],
+      checkWantedLockfileOnly: true,
+      depth: 2,
+      lockfileDir: projectDir,
+      virtualStoreDirMaxLength,
+    }
+    const tree = await buildDependenciesTree([projectDir], opts)
+
+    expect(tree[projectDir].dependencies).toEqual([
+      expect.objectContaining({ name: '@example/private' }),
+    ])
+    expect(tree[projectDir].dependencies?.[0]).not.toHaveProperty('dependencies')
+
+    const observedManifestNames: string[] = []
+    const finderTree = await buildDependenciesTree([projectDir], {
+      ...opts,
+      search: ({ readManifest }) => {
+        observedManifestNames.push(readManifest().name ?? '')
+        return true
+      },
+    })
+    expect(finderTree[projectDir].dependencies).toEqual([])
+    expect(observedManifestNames).toEqual([])
+
+    const projectOnlyTree = await buildDependenciesTree([projectDir], {
+      ...opts,
+      onlyProjects: true,
+    })
+    expect(projectOnlyTree[projectDir].dependencies).toEqual([])
+
+    const allImporterTree = await buildDependenciesTree(undefined, opts)
+    expect(Object.keys(allImporterTree)).toEqual([projectDir])
+    expect(allImporterTree).not.toHaveProperty(privateProjectDir)
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
+
+test('all-workspace trees do not follow importer symlinks outside the discovered workspace', async () => {
+  const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pnpm-symlinked-importers-'))
+  const projectDir = path.join(fixtureDir, 'workspace')
+  const privateProjectDir = path.join(fixtureDir, 'private-project')
+  const symlinkedImporterDir = path.join(projectDir, 'private-link')
+
+  try {
+    fs.mkdirSync(projectDir, { recursive: true })
+    fs.mkdirSync(privateProjectDir, { recursive: true })
+    fs.writeFileSync(path.join(projectDir, 'package.json'), JSON.stringify({
+      name: 'workspace-project',
+      version: '1.0.0',
+      dependencies: { '@example/private': 'workspace:*' },
+    }))
+    fs.writeFileSync(path.join(privateProjectDir, 'package.json'), JSON.stringify({
+      name: '@example/private',
+      version: '9.0.0',
+      dependencies: { '@example/transitive-secret': '1.0.0' },
+    }))
+    fs.symlinkSync(privateProjectDir, symlinkedImporterDir, 'junction')
+    fs.writeFileSync(path.join(projectDir, 'pnpm-lock.yaml'), [
+      "lockfileVersion: '9.0'",
+      'importers:',
+      '  .:',
+      '    dependencies:',
+      "      '@example/private':",
+      '        specifier: workspace:*',
+      '        version: link:private-link',
+      '  private-link:',
+      '    dependencies:',
+      "      '@example/transitive-secret':",
+      '        specifier: 1.0.0',
+      '        version: 1.0.0',
+      'packages:',
+      "  '@example/transitive-secret@1.0.0':",
+      '    resolution: {integrity: sha512-lOLfrmtpmkreuw+9G/zcKnfJGnOPqBvvZqYOaklGJHfyEcEmuItDJee2bDIA9hRK8j0MiYbU5yHEMh0GKG/Ig==}',
+      'snapshots:',
+      "  '@example/transitive-secret@1.0.0': {}",
+      '',
+    ].join('\n'))
+
+    const observedManifestNames: string[] = []
+    const opts = {
+      allowedWorkspaceProjectDirs: [projectDir],
+      checkWantedLockfileOnly: true,
+      depth: 2,
+      lockfileDir: projectDir,
+      virtualStoreDirMaxLength,
+    }
+    const tree = await buildDependenciesTree([projectDir], {
+      ...opts,
+      search: ({ readManifest }) => {
+        observedManifestNames.push(readManifest().name ?? '')
+        return true
+      },
+    })
+
+    expect(tree[projectDir].dependencies).toEqual([])
+    expect(observedManifestNames).toEqual([])
+
+    const allImporterTree = await buildDependenciesTree(undefined, opts)
+    expect(Object.keys(allImporterTree)).toEqual([projectDir])
+    expect(allImporterTree).not.toHaveProperty(symlinkedImporterDir)
+  } finally {
+    fs.rmSync(fixtureDir, { recursive: true, force: true })
+  }
+})
 
 test('one package depth 0', async () => {
   const tree = await buildDependenciesTree([generalFixture], { depth: 0, lockfileDir: generalFixture, virtualStoreDirMaxLength })

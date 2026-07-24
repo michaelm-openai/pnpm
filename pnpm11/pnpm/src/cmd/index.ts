@@ -40,6 +40,7 @@ import * as recursive from './recursive.js'
 import * as root from './root.js'
 
 export const GLOBAL_OPTIONS = pick([
+  'all-workspaces',
   'color',
   'dir',
   'filter',

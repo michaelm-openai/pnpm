@@ -93,6 +93,7 @@ export type StructuredConfigFileKey = typeof structuredConfigFileKeys[number]
  * They are usually CLI flags or workspace-only settings.
  */
 export const excludedPnpmKeys = [
+  'all-workspaces',
   'auto-install-peers',
   'catalog-mode',
   'config-dir',

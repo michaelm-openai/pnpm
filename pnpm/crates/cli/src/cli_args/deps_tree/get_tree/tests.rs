@@ -109,6 +109,7 @@ fn tree_with_graph(
     let opts = GetTreeOptions {
         env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: None,
@@ -128,6 +129,7 @@ fn tree_with_search(
     let opts = GetTreeOptions {
         env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: Some(search),
@@ -559,6 +561,7 @@ fn second_get_tree_call_for_same_node_returns_deduped_children() {
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: None,
@@ -590,6 +593,7 @@ fn deduped_result_preserves_search_match_metadata() {
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: Some(&search),
@@ -626,6 +630,7 @@ fn deduped_dependencies_count_correctly_reflects_subtree_size() {
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: None,
@@ -657,6 +662,7 @@ fn different_max_depth_values_are_cached_independently() {
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: None,
@@ -720,6 +726,7 @@ snapshots:
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: true,
         only_projects: false,
         search: None,
@@ -771,6 +778,7 @@ fn absurdly_deep_chain_is_capped_instead_of_overflowing_the_stack() {
     let opts = GetTreeOptions {
         env: &env,
         graph: &graph,
+        workspace_project_index: None,
         exclude_peer_dependencies: false,
         only_projects: false,
         search: None,

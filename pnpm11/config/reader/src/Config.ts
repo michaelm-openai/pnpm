@@ -32,6 +32,17 @@ export interface PackageManagerNetworkConfig {
   strictSsl?: boolean
 }
 
+export interface WorkspaceProjectContext {
+  workspaceDir: string
+  lockfileDir: string
+  projectDirs: ProjectRootDir[]
+  selectedProjectDirs?: ProjectRootDir[]
+  modulesDir?: string
+  virtualStoreDir?: string
+  virtualStoreDirMaxLength?: number
+  finders?: Record<string, Finder>
+}
+
 /**
  * Runtime state, workspace context, and CLI metadata.
  * These fields are NOT user-facing settings — they are computed at startup
@@ -44,6 +55,7 @@ export interface ConfigContext {
 
   // -- Workspace context --
   allProjects?: Project[]
+  workspaceProjectContexts?: WorkspaceProjectContext[]
   selectedProjectsGraph?: ProjectsGraph
   allProjectsGraph?: ProjectsGraph
   /**
@@ -84,6 +96,7 @@ export interface WantedPackageManager extends EngineDependency {
  * Does NOT include runtime state — see {@link ConfigContext} for that.
  */
 export interface Config extends OptionsFromRootManifest {
+  allWorkspaces?: boolean
   allowNew: boolean
   autoConfirmAllPrompts?: boolean
   autoInstallPeers?: boolean

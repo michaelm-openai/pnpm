@@ -152,6 +152,10 @@ pub struct CliArgs {
     #[clap(short = 'r', long, global = true)]
     pub recursive: bool,
 
+    /// Discover and query projects across all nested pnpm workspaces.
+    #[clap(long, global = true)]
+    pub all_workspaces: bool,
+
     /// Reporter output format.
     // Self-override so a repeated `--reporter` takes the last occurrence,
     // like nopt does — `--silent` expands to `--reporter=silent` (see
@@ -223,6 +227,11 @@ fn parse_store_dir(value: &str) -> Result<PathBuf, std::convert::Infallible> {
 
 impl CliArgs {
     pub fn validate_command_scoped_global_options(&self) -> Result<(), clap::Error> {
+        if self.all_workspaces
+            && !matches!(self.command, CliCommand::List(_) | CliCommand::Ll(_) | CliCommand::Why(_))
+        {
+            return Err(Self::unexpected_argument_error("--all-workspaces"));
+        }
         if self.resume_from.is_some() {
             self.validate_run_scoped_global_option("--resume-from")?;
         }
@@ -247,7 +256,7 @@ impl CliArgs {
     /// the parsed args before dispatch; both the install fast-path bail
     /// and [`Self::run`] then observe the promoted flag.
     pub fn promote_recursive_for_filter(&mut self) {
-        if !self.filter.is_empty() || !self.filter_prod.is_empty() {
+        if self.all_workspaces || !self.filter.is_empty() || !self.filter_prod.is_empty() {
             self.recursive = true;
         }
     }

@@ -1,4 +1,4 @@
-use super::{FindWorkspaceProjectsOpts, Project, find_workspace_projects};
+use super::{FindWorkspaceProjectsOpts, Project, find_workspace_projects, find_workspace_roots};
 use pretty_assertions::assert_eq;
 use std::{fs, path::PathBuf};
 use tempfile::TempDir;
@@ -26,6 +26,51 @@ fn project_names_and_roots(projects: Vec<Project>) -> Vec<(String, PathBuf)> {
             )
         })
         .collect()
+}
+
+#[test]
+fn finds_nested_workspace_roots_without_entering_hidden_fixtures_or_node_modules() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let first = root.join("apps/first");
+    let second = root.join("apps/second");
+    let hidden_fixture = root.join(".fixtures/ignored");
+    let nested_hidden_fixture = root.join("apps/.fixtures/ignored");
+    let ignored = root.join("node_modules/ignored");
+    let ignored_bower = root.join("bower_components/ignored");
+
+    for workspace in [
+        root,
+        first.as_path(),
+        second.as_path(),
+        hidden_fixture.as_path(),
+        nested_hidden_fixture.as_path(),
+        ignored.as_path(),
+        ignored_bower.as_path(),
+    ] {
+        fs::create_dir_all(workspace).unwrap();
+        fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n").unwrap();
+    }
+
+    assert_eq!(find_workspace_roots(root).unwrap(), vec![root.to_path_buf(), first, second]);
+}
+
+#[cfg(unix)]
+#[test]
+fn finds_workspace_roots_without_following_external_directory_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    let external = tmp.path().join("external");
+
+    for workspace in [&root, &external] {
+        fs::create_dir_all(workspace).unwrap();
+        fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n").unwrap();
+    }
+    symlink(&external, root.join("linked-workspace")).unwrap();
+
+    assert_eq!(find_workspace_roots(&root).unwrap(), vec![root]);
 }
 
 #[test]

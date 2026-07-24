@@ -53,6 +53,29 @@ test('no projects matched the filters', async () => {
   }
 })
 
+test('all-workspaces why returns empty JSON when no project matches', async () => {
+  preparePackages([
+    {
+      name: 'project',
+      version: '1.0.0',
+    },
+  ])
+
+  writeYamlFileSync('pnpm-workspace.yaml', { packages: ['**', '!store/**'] })
+
+  const { stdout, status } = execPnpmSync([
+    '--all-workspaces',
+    '--filter=not-exists',
+    'why',
+    'react',
+    '--json',
+    '--lockfile-only',
+  ])
+
+  expect(status).toBe(0)
+  expect(JSON.parse(stdout.toString())).toStrictEqual([])
+})
+
 test('no projects found', async () => {
   prepareEmpty()
 

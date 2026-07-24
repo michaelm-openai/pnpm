@@ -48,6 +48,7 @@ export async function installConfigDepsAndLoadHooks (
   config: Config,
   context: ConfigContext,
   opts?: {
+    installConfigDependencies?: boolean
     tolerateConfigDependenciesErrors?: boolean
     // Set by `self-update`: don't auto-load the repo-controlled default
     // `.pnpmfile.(c|m)js`. Its `updateConfig` hook could rewrite any setting —
@@ -59,7 +60,7 @@ export async function installConfigDepsAndLoadHooks (
     forSelfUpdate?: boolean
   }
 ): Promise<{ config: Config, context: ConfigContext }> {
-  if (config.configDependencies) {
+  if (config.configDependencies && opts?.installConfigDependencies !== false) {
     const store = await createStoreController({ ...config, ...context })
     try {
       await resolveAndInstallConfigDeps(config.configDependencies, {

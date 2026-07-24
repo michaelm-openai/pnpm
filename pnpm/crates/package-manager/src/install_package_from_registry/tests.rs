@@ -120,6 +120,7 @@ fn create_config(store_dir: &Path, modules_dir: &Path, virtual_store_dir: &Path)
         child_concurrency: 1,
         workspace_concurrency: 1,
         recursive: false,
+        all_workspaces: false,
         filter: Vec::new(),
         filter_prod: Vec::new(),
         test_pattern: Vec::new(),

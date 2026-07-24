@@ -1,6 +1,6 @@
 import path from 'node:path'
 
-import { buildDependenciesTree, buildDependentsTree, createPackagesSearcher, type DependenciesTree, type DependencyNode, type ImporterInfo } from '@pnpm/deps.inspection.tree-builder'
+import { buildDependenciesTree, buildDependentsTree, createPackagesSearcher, type DependenciesTree, type DependencyNode, filterWorkspaceImporters, type ImporterInfo, readInspectionModules } from '@pnpm/deps.inspection.tree-builder'
 import { readCurrentLockfile, readWantedLockfile } from '@pnpm/lockfile.fs'
 import type { DependenciesField, Finder, Registries } from '@pnpm/types'
 import { safeReadProjectManifestOnly } from '@pnpm/workspace.project-manifest-reader'
@@ -73,10 +73,12 @@ export async function searchForPackages (
     excludePeerDependencies?: boolean
     lockfileDir: string
     checkWantedLockfileOnly?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
     include?: { [dependenciesField in DependenciesField]: boolean }
     onlyProjects?: boolean
     registries?: Registries
     modulesDir?: string
+    virtualStoreDir?: string
     virtualStoreDirMaxLength: number
     finders?: Finder[]
   }
@@ -90,11 +92,13 @@ export async function searchForPackages (
       include: opts.include,
       lockfileDir: opts.lockfileDir,
       checkWantedLockfileOnly: opts.checkWantedLockfileOnly,
+      allowedWorkspaceProjectDirs: opts.allowedWorkspaceProjectDirs,
       onlyProjects: opts.onlyProjects,
       registries: opts.registries,
       search,
       showDedupedSearchMatches: true,
       modulesDir: opts.modulesDir,
+      virtualStoreDir: opts.virtualStoreDir,
       virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     }))
       .map(async ([projectPath, buildDependenciesTree]) => {
@@ -119,18 +123,22 @@ export async function listForPackages (
     depth?: number
     lockfileDir: string
     checkWantedLockfileOnly?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
     long?: boolean
     include?: { [dependenciesField in DependenciesField]: boolean }
     onlyProjects?: boolean
     reportAs?: 'parseable' | 'tree' | 'json'
     registries?: Registries
     modulesDir?: string
+    virtualStoreDir?: string
     virtualStoreDirMaxLength: number
     finders?: Finder[]
     showSummary?: boolean
   }
 ): Promise<string> {
   const opts = { ...DEFAULTS, ...maybeOpts }
+
+  if (opts.depth === -1) return list(projectPaths, opts)
 
   const pkgs = await searchForPackages(packages, projectPaths, opts)
 
@@ -153,6 +161,7 @@ export async function list (
     excludePeerDependencies?: boolean
     lockfileDir: string
     checkWantedLockfileOnly?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
     long?: boolean
     include?: { [dependenciesField in DependenciesField]: boolean }
     onlyProjects?: boolean
@@ -160,6 +169,7 @@ export async function list (
     registries?: Registries
     showExtraneous?: boolean
     modulesDir?: string
+    virtualStoreDir?: string
     virtualStoreDirMaxLength: number
     finders?: Finder[]
     showSummary?: boolean
@@ -180,9 +190,11 @@ export async function list (
           include: maybeOpts?.include,
           lockfileDir: maybeOpts?.lockfileDir,
           checkWantedLockfileOnly: maybeOpts?.checkWantedLockfileOnly,
+          allowedWorkspaceProjectDirs: maybeOpts?.allowedWorkspaceProjectDirs,
           onlyProjects: maybeOpts?.onlyProjects,
           registries: opts.registries,
           modulesDir: opts.modulesDir,
+          virtualStoreDir: opts.virtualStoreDir,
           virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
         })
     )
@@ -242,31 +254,48 @@ export async function whyForPackages (
     virtualStoreDir?: string
     virtualStoreDirMaxLength?: number
     finders?: Finder[]
+    includeLinkedWorkspaceImporters?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
   }
 ): Promise<string> {
   const reportAs = opts.reportAs ?? 'tree'
   const long = opts.long ?? false
   const depth = opts.depth
 
-  const importerInfoMap = new Map<string, ImporterInfo>()
   const modulesDir = opts.modulesDir ?? 'node_modules'
+  const inspectionModules = opts.checkWantedLockfileOnly
+    ? undefined
+    : await readInspectionModules(opts)
+  const virtualStoreDir = inspectionModules?.virtualStoreDir ?? (opts.virtualStoreDir == null
+    ? path.resolve(opts.lockfileDir, modulesDir, '.pnpm')
+    : path.resolve(opts.lockfileDir, opts.virtualStoreDir))
   const lockfile = opts.checkWantedLockfileOnly
     ? await readWantedLockfile(opts.lockfileDir, { ignoreIncompatible: false })
-    : await readCurrentLockfile(path.join(opts.lockfileDir, modulesDir, '.pnpm'), { ignoreIncompatible: false })
+    : await readCurrentLockfile(virtualStoreDir, { ignoreIncompatible: false })
       ?? await readWantedLockfile(opts.lockfileDir, { ignoreIncompatible: false })
   if (!lockfile) return ''
 
-  const importerIds = Object.keys(lockfile.importers)
+  const authorizedLockfile = filterWorkspaceImporters(lockfile, {
+    lockfileDir: opts.lockfileDir,
+    allowedWorkspaceProjectDirs: opts.includeLinkedWorkspaceImporters &&
+      opts.allowedWorkspaceProjectDirs != null
+      ? [...projectPaths, ...opts.allowedWorkspaceProjectDirs]
+      : undefined,
+  })
+  const authorizedImporterEntries = Object.entries(authorizedLockfile.importers)
+  const importerIds = authorizedImporterEntries.map(([importerId]) => importerId)
+  const importerInfoMap = new Map<string, ImporterInfo>()
   const manifests = await Promise.all(
     importerIds.map((importerId) => safeReadProjectManifestOnly(path.join(opts.lockfileDir, importerId)))
   )
   for (let i = 0; i < importerIds.length; i++) {
     const importerId = importerIds[i]
     const manifest = manifests[i]
-    importerInfoMap.set(importerId, {
-      name: manifest?.name ?? (importerId === '.' ? 'the root project' : importerId),
-      version: manifest?.version ?? '',
-    })
+    const name = manifest?.name ?? (importerId === '.' ? 'the root project' : importerId)
+    const version = manifest?.version ?? ''
+    importerInfoMap.set(importerId, opts.includeLinkedWorkspaceImporters && manifest
+      ? { name, version, manifest: { ...manifest, name, version } }
+      : { name, version })
   }
 
   const trees = await buildDependentsTree(packages, projectPaths, {
@@ -274,12 +303,15 @@ export async function whyForPackages (
     include: opts.include,
     checkWantedLockfileOnly: opts.checkWantedLockfileOnly,
     modulesDir: opts.modulesDir,
+    resolvedModulesDir: inspectionModules?.modulesDir,
+    modules: inspectionModules?.modules,
     virtualStoreDir: opts.virtualStoreDir,
     virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     registries: opts.registries,
     finders: opts.finders,
     importerInfoMap,
-    lockfile,
+    includeLinkedWorkspaceImporters: opts.includeLinkedWorkspaceImporters,
+    lockfile: authorizedLockfile,
   })
 
   switch (reportAs) {

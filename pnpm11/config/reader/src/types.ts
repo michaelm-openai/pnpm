@@ -5,6 +5,7 @@ import type { TrustPolicy } from '@pnpm/types'
 import { npmConfigTypes } from './npmConfigTypes.js'
 
 export const pnpmTypes = {
+  'all-workspaces': Boolean,
   'auto-install-peers': Boolean,
   bail: Boolean,
   ci: Boolean,

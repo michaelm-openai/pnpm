@@ -7,6 +7,7 @@ import { why } from '@pnpm/deps.inspection.commands'
 import type { PnpmError } from '@pnpm/error'
 import { prepare } from '@pnpm/prepare'
 import { REGISTRY_MOCK_PORT } from '@pnpm/testing.registry-mock'
+import { filterProjectsBySelectorObjectsFromDir } from '@pnpm/workspace.projects-filter'
 import { safeExeca as execa } from 'execa'
 
 const pnpmBin = path.join(import.meta.dirname, '../../../../../pnpm/bin/pnpm.mjs')
@@ -53,6 +54,52 @@ test('why --lockfile-only ignores malformed installed metadata', async () => {
 
   expect(stripAnsi(output)).toContain('@pnpm.e2e/pkg-with-1-dep@100.0.0')
   expect(stripAnsi(output)).toContain('project@0.0.0')
+})
+
+test('all-workspaces why resolves finders from their owning workspace', async () => {
+  prepare({
+    name: 'nested-app',
+    version: '1.0.0',
+    dependencies: { '@pnpm.e2e/pkg-with-1-dep': '100.0.0' },
+  })
+  await execa('node', [pnpmBin, 'install', '--registry', `http://localhost:${REGISTRY_MOCK_PORT}`])
+
+  const projects = await filterProjectsBySelectorObjectsFromDir(process.cwd(), [])
+  const nestedApp = projects.allProjects.find(({ manifest }) => manifest.name === 'nested-app')
+  if (nestedApp == null) throw new Error('Expected nested-app in the workspace projects')
+
+  const output = await why.handler({
+    ...projects,
+    allWorkspaces: true,
+    dir: process.cwd(),
+    findBy: ['workspace-finder'],
+    finders: {
+      'workspace-finder': () => {
+        throw new Error('The root finder must not be used for a nested workspace')
+      },
+    },
+    json: true,
+    lockfileOnly: true,
+    recursive: true,
+    virtualStoreDirMaxLength: process.platform === 'win32' ? 60 : 120,
+    workspaceProjectContexts: [{
+      workspaceDir: path.join(process.cwd(), 'nested-workspace'),
+      lockfileDir: process.cwd(),
+      projectDirs: [nestedApp.rootDir],
+      finders: {
+        'workspace-finder': ({ name }) => name === '@pnpm.e2e/pkg-with-1-dep'
+          ? 'nested workspace finder'
+          : false,
+      },
+    }],
+  }, [])
+
+  expect(JSON.parse(output)).toEqual(expect.arrayContaining([
+    expect.objectContaining({
+      name: '@pnpm.e2e/pkg-with-1-dep',
+      searchMessage: 'nested workspace finder',
+    }),
+  ]))
 })
 
 test('`pnpm why` should fail if no package name was provided', async () => {

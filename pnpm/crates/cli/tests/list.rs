@@ -44,6 +44,364 @@ fn recursive_project_names(pacquet: Command, extra_args: &[&str]) -> BTreeSet<St
     packages.iter().map(|pkg| pkg["name"].as_str().expect("package name").to_string()).collect()
 }
 
+fn all_workspace_project_entries(pacquet: Command, extra_args: &[&str]) -> Vec<Value> {
+    let output = pacquet
+        .with_arg("--all-workspaces")
+        .with_args(extra_args)
+        .with_arg("list")
+        .with_args(["--depth", "-1", "--lockfile-only", "--json"])
+        .output()
+        .expect("spawn cross-workspace list");
+
+    assert!(
+        output.status.success(),
+        "cross-workspace list should succeed:\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    serde_json::from_slice(&output.stdout).expect("parse cross-workspace list JSON")
+}
+
+fn write_nested_workspace(workspace: &Path) {
+    let nested = workspace.join("nested");
+    fs::create_dir_all(&nested).expect("create nested workspace");
+    fs::write(nested.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
+        .expect("write nested workspace manifest");
+    let invalid = workspace.join("invalid");
+    fs::create_dir_all(&invalid).expect("create invalid sibling workspace");
+    fs::write(invalid.join("pnpm-workspace.yaml"), "packages: [\n")
+        .expect("write invalid sibling workspace manifest");
+    fs::write(
+        nested.join("package.json"),
+        json!({ "name": "nested-root", "version": "1.0.0" }).to_string(),
+    )
+    .expect("write nested workspace root manifest");
+
+    for (name, manifest) in [
+        (
+            "core",
+            json!({
+                "name": "nested-core-app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "@example/core": "file:../../../packages/core"
+                },
+            }),
+        ),
+        (
+            "dev",
+            json!({
+                "name": "nested-dev-app",
+                "version": "1.0.0",
+                "devDependencies": {
+                    "@example/core": "file:../../../packages/core"
+                },
+            }),
+        ),
+        (
+            "platform",
+            json!({
+                "name": "nested-platform-app",
+                "version": "1.0.0",
+                "dependencies": {
+                    "@example/platform": "file:../../../packages/platform"
+                },
+            }),
+        ),
+    ] {
+        let project = nested.join("apps").join(name);
+        fs::create_dir_all(&project).expect("create nested workspace project");
+        fs::write(project.join("package.json"), manifest.to_string())
+            .expect("write nested workspace project manifest");
+    }
+}
+
+#[test]
+fn all_workspaces_reverse_filters_include_nested_file_dependencies() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            ("core", json!({ "name": "@example/core", "version": "1.0.0" })),
+            ("platform", json!({ "name": "@example/platform", "version": "1.0.0" })),
+        ],
+    );
+    write_nested_workspace(&workspace);
+
+    let names = recursive_project_names(
+        pacquet,
+        &["--all-workspaces", "--filter", "...^@example/core", "--filter", "...^@example/platform"],
+    );
+
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "nested-core-app".to_string(),
+            "nested-dev-app".to_string(),
+            "nested-platform-app".to_string(),
+        ]),
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_production_filters_exclude_nested_dev_dependencies() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            ("core", json!({ "name": "@example/core", "version": "1.0.0" })),
+            ("platform", json!({ "name": "@example/platform", "version": "1.0.0" })),
+        ],
+    );
+    write_nested_workspace(&workspace);
+
+    let names = recursive_project_names(
+        pacquet,
+        &[
+            "--all-workspaces",
+            "--filter-prod",
+            "...^@example/core",
+            "--filter-prod",
+            "...^@example/platform",
+        ],
+    );
+
+    assert_eq!(
+        names,
+        BTreeSet::from(["nested-core-app".to_string(), "nested-platform-app".to_string(),]),
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_preserves_every_workspace_owning_an_external_project() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            ("core", json!({ "name": "@example/core", "version": "1.0.0" })),
+            (
+                "shared-app",
+                json!({
+                    "name": "shared-app",
+                    "version": "1.0.0",
+                    "dependencies": { "@example/core": "workspace:*" },
+                }),
+            ),
+        ],
+    );
+
+    let nested = workspace.join("nested");
+    fs::create_dir_all(&nested).expect("create nested workspace");
+    fs::write(
+        nested.join("pnpm-workspace.yaml"),
+        "packages:\n  - .\n  - ../packages/core\n  - ../packages/shared-app\n",
+    )
+    .expect("write external workspace patterns");
+    fs::write(
+        nested.join("package.json"),
+        json!({ "name": "nested-root", "version": "1.0.0", "private": true }).to_string(),
+    )
+    .expect("write nested root manifest");
+
+    let entries = all_workspace_project_entries(pacquet, &["--filter", "...^@example/core"]);
+    let owners: BTreeSet<String> = entries
+        .iter()
+        .filter(|entry| entry["name"] == "shared-app")
+        .map(|entry| entry["workspace"].as_str().expect("workspace owner").to_string())
+        .collect();
+
+    assert_eq!(
+        owners,
+        BTreeSet::from([
+            dunce::canonicalize(&workspace)
+                .expect("canonicalize root workspace")
+                .to_string_lossy()
+                .into_owned(),
+            dunce::canonicalize(&nested)
+                .expect("canonicalize nested workspace")
+                .to_string_lossy()
+                .into_owned(),
+        ]),
+        "each real workspace membership must retain its own output context: {entries:#?}",
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_resolves_same_named_packages_within_their_own_workspace() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            ("core", json!({ "name": "@example/core", "version": "3.0.0" })),
+            (
+                "root-app",
+                json!({
+                    "name": "root-app",
+                    "version": "1.0.0",
+                    "dependencies": { "@example/core": "workspace:^3.0.0" },
+                }),
+            ),
+        ],
+    );
+
+    let nested = workspace.join("nested");
+    fs::create_dir_all(nested.join("packages/core")).expect("create nested core package");
+    fs::create_dir_all(nested.join("packages/app")).expect("create nested application");
+    fs::write(nested.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+        .expect("write nested workspace patterns");
+    fs::write(
+        nested.join("package.json"),
+        json!({ "name": "nested-root", "version": "1.0.0", "private": true }).to_string(),
+    )
+    .expect("write nested root manifest");
+    fs::write(
+        nested.join("packages/core/package.json"),
+        json!({ "name": "@example/core", "version": "2.0.0" }).to_string(),
+    )
+    .expect("write independently versioned target");
+    fs::write(
+        nested.join("packages/app/package.json"),
+        json!({
+            "name": "nested-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "@example/core": "workspace:*",
+                "external-core": "file:../../../packages/core"
+            },
+        })
+        .to_string(),
+    )
+    .expect("write nested application manifest");
+
+    let entries = all_workspace_project_entries(pacquet, &["--filter", "...^@example/core"]);
+    let projects: BTreeSet<(String, String)> = entries
+        .iter()
+        .map(|entry| {
+            (
+                entry["name"].as_str().expect("project name").to_string(),
+                entry["workspace"].as_str().expect("workspace owner").to_string(),
+            )
+        })
+        .collect();
+
+    assert_eq!(
+        projects,
+        BTreeSet::from([
+            (
+                "root-app".to_string(),
+                dunce::canonicalize(&workspace)
+                    .expect("canonicalize root workspace")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "nested-app".to_string(),
+                dunce::canonicalize(&nested)
+                    .expect("canonicalize nested workspace")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ]),
+        "same-name targets must resolve only inside each workspace: {entries:#?}",
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_does_not_treat_file_tarballs_as_workspace_projects() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[("core", json!({ "name": "@example/core", "version": "1.0.0" }))],
+    );
+
+    let nested = workspace.join("nested");
+    fs::create_dir_all(nested.join("apps/app")).expect("create nested application");
+    fs::create_dir_all(nested.join("vendor")).expect("create vendor directory");
+    fs::write(nested.join("vendor/core.tgz"), b"not a workspace directory")
+        .expect("write local tarball fixture");
+    fs::write(nested.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
+        .expect("write nested workspace patterns");
+    fs::write(
+        nested.join("package.json"),
+        json!({ "name": "nested-root", "version": "1.0.0", "private": true }).to_string(),
+    )
+    .expect("write nested root manifest");
+    fs::write(
+        nested.join("apps/app/package.json"),
+        json!({
+            "name": "tarball-app",
+            "version": "1.0.0",
+            "dependencies": { "@example/core": "file:../../vendor/core.tgz" },
+        })
+        .to_string(),
+    )
+    .expect("write local tarball dependency");
+
+    let entries = all_workspace_project_entries(pacquet, &["--filter", "...^@example/core"]);
+    assert!(
+        !entries.iter().any(|entry| entry["name"] == "tarball-app"),
+        "a vendored archive is not a dependency on the live workspace package: {entries:#?}",
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_project_only_list_does_not_parse_lockfiles() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    write_workspace(
+        &workspace,
+        &[
+            ("core", json!({ "name": "@example/core", "version": "1.0.0" })),
+            ("platform", json!({ "name": "@example/platform", "version": "1.0.0" })),
+        ],
+    );
+    write_nested_workspace(&workspace);
+    fs::write(workspace.join("pnpm-lock.yaml"), "invalid: [\n")
+        .expect("write unreadable root lockfile");
+    fs::write(workspace.join("nested/pnpm-lock.yaml"), "invalid: [\n")
+        .expect("write unreadable nested lockfile");
+
+    let names = recursive_project_names(
+        pacquet,
+        &["--all-workspaces", "--filter", "...^@example/core", "--lockfile-only"],
+    );
+
+    assert_eq!(
+        names,
+        BTreeSet::from(["nested-core-app".to_string(), "nested-dev-app".to_string()]),
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_rejects_mutating_commands() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+
+    let output = pacquet
+        .with_args(["--all-workspaces", "install"])
+        .output()
+        .expect("run cross-workspace install");
+
+    assert!(!output.status.success(), "cross-workspace install should be rejected");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("--all-workspaces"), "stderr: {stderr}");
+    assert!(
+        !workspace.join("node_modules").exists(),
+        "rejecting the query-only option must not install packages",
+    );
+
+    drop(root);
+}
+
 #[test]
 fn recursive_list_depth_minus_one_json_lists_workspace_projects() {
     let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();

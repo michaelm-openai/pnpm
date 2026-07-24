@@ -29,8 +29,9 @@ use super::{
     ping::PingArgs,
     prefix::PrefixArgs,
     publish::PublishArgs,
+    recursive::WorkspaceQueryOptions,
     repo::RepoArgs,
-    reporter::ReporterType,
+    reporter::{ReporterType, reporter_emit},
     root::RootArgs,
     sbom::SbomArgs,
     search::SearchArgs,
@@ -52,7 +53,19 @@ use super::{
 use clap::CommandFactory;
 use pacquet_config::Config;
 use pacquet_default_reporter::DefaultReporter;
-use pacquet_reporter::{NdjsonReporter, SilentReporter};
+use pacquet_reporter::{LogEvent, NdjsonReporter, SilentReporter};
+
+fn workspace_query_reporter(reporter: ReporterType, json: bool, parseable: bool) -> ReporterType {
+    if (json || parseable) && matches!(reporter, ReporterType::Default | ReporterType::AppendOnly) {
+        ReporterType::Silent
+    } else {
+        reporter
+    }
+}
+
+fn workspace_query_emit(reporter: ReporterType, json: bool, parseable: bool) -> fn(&LogEvent) {
+    reporter_emit(workspace_query_reporter(reporter, json, parseable))
+}
 
 pub(super) fn recursive<'a>(_ctx: &RunCtx<'a>) -> miette::Result<CommandFuture<'a>> {
     Ok(Box::pin(async move {
@@ -134,7 +147,12 @@ pub(super) fn list<'a>(ctx: &RunCtx<'a>, args: ListArgs) -> miette::Result<Comma
     let config = (ctx.config)()?;
     let dir = ctx.dir;
     let recursive = ctx.recursive;
-    Ok(Box::pin(async move { args.run(config, dir, recursive).await }))
+    let workspace_query = WorkspaceQueryOptions {
+        load_config: ctx.workspace_config,
+        emit: workspace_query_emit(ctx.reporter, args.json, args.parseable),
+        reporter: workspace_query_reporter(ctx.reporter, args.json, args.parseable),
+    };
+    Ok(Box::pin(async move { args.run(config, dir, recursive, &workspace_query).await }))
 }
 
 pub(super) fn ll<'a>(ctx: &RunCtx<'a>, mut args: ListArgs) -> miette::Result<CommandFuture<'a>> {
@@ -142,7 +160,12 @@ pub(super) fn ll<'a>(ctx: &RunCtx<'a>, mut args: ListArgs) -> miette::Result<Com
     let config = (ctx.config)()?;
     let dir = ctx.dir;
     let recursive = ctx.recursive;
-    Ok(Box::pin(async move { args.run(config, dir, recursive).await }))
+    let workspace_query = WorkspaceQueryOptions {
+        load_config: ctx.workspace_config,
+        emit: workspace_query_emit(ctx.reporter, args.json, args.parseable),
+        reporter: workspace_query_reporter(ctx.reporter, args.json, args.parseable),
+    };
+    Ok(Box::pin(async move { args.run(config, dir, recursive, &workspace_query).await }))
 }
 
 pub(super) fn licenses<'a>(
@@ -156,7 +179,20 @@ pub(super) fn licenses<'a>(
 }
 
 pub(super) fn why<'a>(ctx: &RunCtx<'a>, args: WhyArgs) -> miette::Result<CommandFuture<'a>> {
-    Ok(Box::pin(args.run((ctx.state)(true)?)))
+    let workspace_query = WorkspaceQueryOptions {
+        load_config: ctx.workspace_config,
+        emit: workspace_query_emit(ctx.reporter, args.json, args.parseable),
+        reporter: workspace_query_reporter(ctx.reporter, args.json, args.parseable),
+    };
+    if ctx.all_workspaces {
+        let config = (ctx.config)()?;
+        let dir = ctx.dir;
+        return Ok(Box::pin(async move {
+            args.run_all_workspaces(config, dir, &workspace_query).await
+        }));
+    }
+    let state = (ctx.state)(true)?;
+    Ok(Box::pin(async move { args.run(state, &workspace_query).await }))
 }
 
 pub(super) fn sbom<'a>(ctx: &RunCtx<'a>, args: SbomArgs) -> miette::Result<CommandFuture<'a>> {

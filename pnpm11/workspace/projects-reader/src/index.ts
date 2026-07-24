@@ -1,7 +1,10 @@
+import path from 'node:path'
+
 import { packageIsInstallable } from '@pnpm/cli.utils'
 import { logger } from '@pnpm/logger'
 import type { Project, ProjectManifest, SupportedArchitectures } from '@pnpm/types'
 import { lexCompare } from '@pnpm/util.lex-comparator'
+import { glob } from 'tinyglobby'
 
 import { findPackages } from './findPackages.js'
 
@@ -21,6 +24,27 @@ export interface FindWorkspaceProjectsOpts {
   nodeVersion?: string
   sharedWorkspaceLockfile?: boolean
   supportedArchitectures?: SupportedArchitectures
+}
+
+export async function findWorkspaceRoots (workspaceRoot: string): Promise<string[]> {
+  const workspaceManifests = await glob('**/pnpm-workspace.yaml', {
+    absolute: true,
+    cwd: workspaceRoot,
+    expandDirectories: false,
+    followSymbolicLinks: false,
+    ignore: [
+      '**/.*/**',
+      '**/.git/**',
+      '**/bower_components/**',
+      '**/node_modules/**',
+    ],
+    onlyFiles: true,
+  })
+
+  return Array.from(new Set([
+    workspaceRoot,
+    ...workspaceManifests.map((manifestPath) => path.dirname(manifestPath)),
+  ])).sort(lexCompare)
 }
 
 export async function findWorkspaceProjects (

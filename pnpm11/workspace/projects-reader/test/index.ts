@@ -7,6 +7,7 @@ import { logger } from '@pnpm/logger'
 import {
   findWorkspaceProjects,
   findWorkspaceProjectsNoCheck,
+  findWorkspaceRoots,
 } from '@pnpm/workspace.projects-reader'
 import { readWorkspaceManifest } from '@pnpm/workspace.workspace-manifest-reader'
 
@@ -16,6 +17,71 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.mocked(logger.warn).mockRestore()
+})
+
+test('findWorkspaceRoots discovers nested workspaces and excludes hidden fixtures and installed dependencies', async () => {
+  const workspaceRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'pnpm-all-workspaces-'))
+
+  try {
+    const workspaceDirs = [
+      workspaceRoot,
+      path.join(workspaceRoot, 'apps/first'),
+      path.join(workspaceRoot, 'apps/second'),
+      path.join(workspaceRoot, '.fixtures/ignored'),
+      path.join(workspaceRoot, 'apps/.fixtures/ignored'),
+      path.join(workspaceRoot, 'bower_components/ignored'),
+      path.join(workspaceRoot, 'node_modules/ignored'),
+    ]
+
+    await Promise.all(workspaceDirs.map(async (workspaceDir) => {
+      await fs.mkdir(workspaceDir, { recursive: true })
+      await fs.writeFile(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    }))
+
+    expect(await findWorkspaceRoots(workspaceRoot)).toStrictEqual([
+      workspaceRoot,
+      path.join(workspaceRoot, 'apps/first'),
+      path.join(workspaceRoot, 'apps/second'),
+    ])
+  } finally {
+    await fs.rm(workspaceRoot, { force: true, recursive: true })
+  }
+})
+
+test('findWorkspaceRoots does not follow directory symlinks outside the workspace', async () => {
+  const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pnpm-workspace-symlink-'))
+  const workspaceRoot = path.join(fixtureDir, 'workspace')
+  const externalWorkspace = path.join(fixtureDir, 'external')
+
+  try {
+    await Promise.all([workspaceRoot, externalWorkspace].map(async (workspaceDir) => {
+      await fs.mkdir(workspaceDir, { recursive: true })
+      await fs.writeFile(path.join(workspaceDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    }))
+    await fs.symlink(externalWorkspace, path.join(workspaceRoot, 'linked-workspace'), 'junction')
+
+    expect(await findWorkspaceRoots(workspaceRoot)).toStrictEqual([workspaceRoot])
+  } finally {
+    await fs.rm(fixtureDir, { force: true, recursive: true })
+  }
+})
+
+test('findWorkspaceRoots discovers nested workspaces when the requested directory has no workspace manifest', async () => {
+  const fixtureDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pnpm-workspace-dir-'))
+  const workspaceRoot = path.join(fixtureDir, 'requested')
+  const nestedWorkspace = path.join(workspaceRoot, 'nested')
+
+  try {
+    await fs.mkdir(nestedWorkspace, { recursive: true })
+    await fs.writeFile(path.join(nestedWorkspace, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+
+    expect(await findWorkspaceRoots(workspaceRoot)).toStrictEqual([
+      workspaceRoot,
+      nestedWorkspace,
+    ])
+  } finally {
+    await fs.rm(fixtureDir, { force: true, recursive: true })
+  }
 })
 
 test('findWorkspaceProjectsNoCheck() skips engine checks', async () => {

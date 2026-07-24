@@ -18,6 +18,11 @@ pub trait BaseProject {
 pub trait GraphProject: BaseProject {
     fn manifest_version(&self) -> Option<&str>;
 
+    /// Whether this project can satisfy a workspace dependency by package name.
+    fn is_workspace_member(&self) -> bool {
+        true
+    }
+
     /// `(name, raw_specifier)` pairs merged across `peerDependencies`,
     /// `devDependencies` (unless `ignore_dev_deps`),
     /// `optionalDependencies`, and `dependencies`, in that precedence:

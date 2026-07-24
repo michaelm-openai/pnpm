@@ -113,6 +113,35 @@ fn extract_applies_inject_workspace_packages_and_node_linker_overrides() {
 }
 
 #[test]
+fn cli_lockfile_overrides_take_precedence_over_workspace_settings() {
+    let (overrides, remaining) = ConfigOverrides::extract(argv([
+        "pacquet",
+        "--config.lockfile-dir=cli-lockfiles",
+        "--config.shared-workspace-lockfile=true",
+        "list",
+    ]));
+    assert_eq!(remaining, argv(["pacquet", "list"]));
+
+    let mut config = Config { shared_workspace_lockfile: false, ..Config::default() };
+    config.explicit_settings.insert(
+        "lockfileDir".to_string(),
+        serde_json::Value::String("workspace-lockfiles".to_string()),
+    );
+
+    overrides.apply(&mut config);
+
+    assert_eq!(
+        config.explicit_settings.get("lockfileDir").and_then(serde_json::Value::as_str),
+        Some("cli-lockfiles"),
+    );
+    assert!(config.shared_workspace_lockfile);
+    assert_eq!(
+        config.explicit_settings.get("sharedWorkspaceLockfile"),
+        Some(&serde_json::Value::Bool(true)),
+    );
+}
+
+#[test]
 fn config_tokens_after_external_command_stay_in_argv() {
     let (overrides, remaining) = ConfigOverrides::extract(argv([
         "pacquet",

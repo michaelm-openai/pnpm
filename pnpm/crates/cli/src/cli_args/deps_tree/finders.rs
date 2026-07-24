@@ -12,6 +12,7 @@ use pacquet_store_dir::{StoreDir, StoreIndex, store_index_key};
 
 use super::{
     TreeNodeId,
+    build::WorkspaceProjectIndex,
     dependents::resolve_package_nodes,
     graph::DependencyGraph,
     pkg_info::{ManifestSource, PkgInfoEnv},
@@ -66,6 +67,7 @@ pub(crate) async fn resolve_finders(
 pub(crate) fn finder_candidates(
     env: &PkgInfoEnv<'_>,
     graph: &DependencyGraph,
+    workspace_projects: Option<&WorkspaceProjectIndex>,
 ) -> Vec<(String, Option<TreeNodeId>, ManifestSource)> {
     let resolved = resolve_package_nodes(env, graph);
     let mut seen: std::collections::HashSet<(String, Option<TreeNodeId>)> =
@@ -85,10 +87,12 @@ pub(crate) fn finder_candidates(
         // tree materialization uses: the parent importer's directory
         // for importer parents, the lockfile root otherwise.
         let linked_path_base_dir = match parent_id {
-            TreeNodeId::Importer(importer_id) => {
-                super::build::safe_importer_dir(&env.lockfile_dir, importer_id)
-                    .unwrap_or_else(|| env.lockfile_dir.clone())
-            }
+            TreeNodeId::Importer(importer_id) => super::build::authorized_importer_dir(
+                &env.lockfile_dir,
+                importer_id,
+                workspace_projects,
+            )
+            .unwrap_or_else(|| env.lockfile_dir.clone()),
             TreeNodeId::Package(_) => env.lockfile_dir.clone(),
         };
         for edge in &node.edges {
@@ -99,31 +103,40 @@ pub(crate) fn finder_candidates(
                     }
                 }
                 Some(target @ TreeNodeId::Importer(importer_id)) => {
-                    let Some(importer_dir) =
-                        super::build::safe_importer_dir(&env.lockfile_dir, importer_id)
-                    else {
+                    let Some(importer_dir) = super::build::authorized_importer_dir(
+                        &env.lockfile_dir,
+                        importer_id,
+                        workspace_projects,
+                    ) else {
                         continue;
                     };
+                    let manifest = super::build::read_project_manifest(&importer_dir);
                     push(
                         edge.alias.clone(),
                         Some(target),
                         ManifestSource {
                             path: importer_dir,
                             integrity: None,
-                            name: edge.alias.clone(),
-                            version: edge.ref_display.clone(),
+                            name: manifest.name.unwrap_or_else(|| edge.alias.clone()),
+                            version: manifest.version.unwrap_or_else(|| edge.ref_display.clone()),
                         },
                     );
                 }
                 None => {
                     let link_target = edge.link_target.clone().unwrap_or_default();
+                    let linked_path =
+                        pacquet_fs::lexical_normalize(&linked_path_base_dir.join(link_target));
+                    if edge.link_target.is_some()
+                        && workspace_projects
+                            .is_some_and(|projects| !projects.contains_project(&linked_path))
+                    {
+                        continue;
+                    }
                     push(
                         edge.alias.clone(),
                         None,
                         ManifestSource {
-                            path: pacquet_fs::lexical_normalize(
-                                &linked_path_base_dir.join(link_target),
-                            ),
+                            path: linked_path,
                             integrity: None,
                             name: edge.alias.clone(),
                             version: edge.ref_display.clone(),

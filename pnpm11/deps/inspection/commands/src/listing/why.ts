@@ -6,7 +6,7 @@ import { PnpmError } from '@pnpm/error'
 import { pick } from 'ramda'
 import { renderHelp } from 'render-help'
 
-import { BASE_RC_OPTION_KEYS, computeInclude, determineReportAs, resolveFinders, SHARED_CLI_HELP_OPTIONS } from './common.js'
+import { BASE_RC_OPTION_KEYS, computeInclude, determineReportAs, groupWorkspaceProjectDirs, mergeWorkspaceOutputs, renderWorkspaceInspection, resolveFinders, SHARED_CLI_HELP_OPTIONS } from './common.js'
 import { EXCLUDE_PEERS_HELP, type ListCommandOptions } from './list.js'
 
 export function rcOptionsTypes (): Record<string, unknown> {
@@ -67,7 +67,6 @@ export async function handler (
   }
 
   const include = computeInclude(opts)
-  const finders = resolveFinders(opts)
   const lockfileDir = opts.lockfileDir ?? opts.dir
   const reportAs = determineReportAs(opts)
   const depth = opts.cliOptions?.['depth'] as number | undefined
@@ -75,6 +74,40 @@ export async function handler (
   const projectPaths = opts.recursive && opts.selectedProjectsGraph
     ? Object.keys(opts.selectedProjectsGraph)
     : [opts.dir]
+
+  if (opts.allWorkspaces && opts.workspaceProjectContexts) {
+    const selectedProjectPaths = new Set(projectPaths)
+    const projectDirsByWorkspace = groupWorkspaceProjectDirs(opts.workspaceProjectContexts)
+    const outputs = await Promise.all(opts.workspaceProjectContexts.map(async (context) => {
+      const paths = (context.selectedProjectDirs ?? context.projectDirs)
+        .filter((projectDir) => selectedProjectPaths.has(projectDir))
+      if (paths.length === 0) return { output: '', workspaceDir: context.workspaceDir }
+
+      return {
+        output: await renderWorkspaceInspection(
+          context.workspaceDir,
+          opts.workspaceDir ?? opts.dir,
+          () => whyForPackages(params, paths, {
+            depth,
+            include,
+            long: opts.long,
+            lockfileDir: context.lockfileDir,
+            reportAs,
+            modulesDir: context.modulesDir,
+            virtualStoreDir: context.virtualStoreDir,
+            virtualStoreDirMaxLength: context.virtualStoreDirMaxLength ?? opts.virtualStoreDirMaxLength,
+            checkWantedLockfileOnly: opts.lockfileOnly,
+            includeLinkedWorkspaceImporters: true,
+            allowedWorkspaceProjectDirs: projectDirsByWorkspace.get(context.workspaceDir),
+            finders: resolveFinders({ findBy: opts.findBy, finders: context.finders }),
+          })
+        ),
+        workspaceDir: context.workspaceDir,
+      }
+    }))
+
+    return mergeWorkspaceOutputs(outputs, reportAs)
+  }
 
   return whyForPackages(params, projectPaths, {
     depth,
@@ -86,6 +119,6 @@ export async function handler (
     virtualStoreDir: opts.virtualStoreDir,
     virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     checkWantedLockfileOnly: opts.lockfileOnly,
-    finders,
+    finders: resolveFinders(opts),
   })
 }

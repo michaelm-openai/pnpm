@@ -1,7 +1,7 @@
 import path from 'node:path'
 
 import { normalizeRegistries } from '@pnpm/config.normalize-registries'
-import { readModulesManifest } from '@pnpm/installing.modules-yaml'
+import { type Modules, readModulesManifest } from '@pnpm/installing.modules-yaml'
 import {
   getLockfileImporterId,
   type LockfileObject,
@@ -56,6 +56,7 @@ export interface DependentsTree {
 export interface ImporterInfo {
   name: string
   version: string
+  manifest?: DependencyManifest
 }
 
 interface WalkContext {
@@ -66,6 +67,7 @@ interface WalkContext {
   importerInfoMap: Map<string, ImporterInfo>
   resolvedPackageNodes: Map<string, { path: string, readManifest: () => DependencyManifest }>
   nameFormatter?: (info: { name: string, version: string, manifest: DependencyManifest }) => string | undefined
+  includeLinkedWorkspaceImporters: boolean
   /** Tracks nodes on the current path for cycle detection. Mutated during walk. */
   visited: Set<string>
   /** Tracks nodes already fully expanded, for deduplication across branches. */
@@ -80,6 +82,8 @@ export async function buildDependentsTree (
     include?: { [field in DependenciesField]?: boolean }
     checkWantedLockfileOnly?: boolean
     modulesDir?: string
+    resolvedModulesDir?: string
+    modules?: Modules | null
     virtualStoreDir?: string
     virtualStoreDirMaxLength?: number
     registries?: Registries
@@ -87,10 +91,16 @@ export async function buildDependentsTree (
     importerInfoMap: Map<string, ImporterInfo>
     lockfile: LockfileObject
     nameFormatter?: (info: { name: string, version: string, manifest: DependencyManifest }) => string | undefined
+    includeLinkedWorkspaceImporters?: boolean
   }
 ): Promise<DependentsTree[]> {
-  const modulesDir = await realpathMissing(path.join(opts.lockfileDir, opts.modulesDir ?? 'node_modules'))
-  const modules = opts.checkWantedLockfileOnly ? null : await readModulesManifest(modulesDir)
+  const modulesDir = opts.resolvedModulesDir ??
+    await realpathMissing(path.resolve(opts.lockfileDir, opts.modulesDir ?? 'node_modules'))
+  const modules = opts.checkWantedLockfileOnly
+    ? null
+    : opts.modules === undefined
+      ? await readModulesManifest(modulesDir)
+      : opts.modules
   const registries = normalizeRegistries({
     ...opts.registries,
     ...modules?.registries,
@@ -155,12 +165,49 @@ export async function buildDependentsTree (
     importerInfoMap: opts.importerInfoMap,
     resolvedPackageNodes,
     nameFormatter: opts.nameFormatter,
+    includeLinkedWorkspaceImporters: opts.includeLinkedWorkspaceImporters === true,
     visited: new Set(),
     expanded: new Set(),
   }
 
   for (const [serialized, node] of graph.nodes) {
-    if (node.nodeId.type !== 'package') continue
+    if (node.nodeId.type === 'importer') {
+      if (!opts.includeLinkedWorkspaceImporters) continue
+
+      const incomingEdges = reverseMap.get(serialized)
+      if (!incomingEdges?.length) continue
+
+      const importerInfo = opts.importerInfoMap.get(node.nodeId.importerId)
+      if (importerInfo == null) continue
+
+      const { name, version } = importerInfo
+      const readManifest = (): DependencyManifest => importerInfo.manifest ?? { name, version }
+      let matched = search({ alias: name, name, version, readManifest })
+      if (!matched) {
+        for (const edge of incomingEdges) {
+          if (edge.alias === name) continue
+          matched = search({ alias: edge.alias, name, version, readManifest })
+          if (matched) break
+        }
+      }
+      if (!matched) continue
+
+      ctx.visited = new Set([serialized])
+      ctx.expanded = new Set()
+      const tree: DependentsTree = {
+        name,
+        displayName: opts.nameFormatter?.({ name, version, manifest: readManifest() }),
+        version,
+        path: path.resolve(opts.lockfileDir, node.nodeId.importerId),
+        dependents: walkReverse(serialized, ctx),
+      }
+      if (typeof matched === 'string') {
+        tree.searchMessage = matched
+      }
+      trees.push(tree)
+      continue
+    }
+
     const depPath = node.nodeId.depPath
     const snapshot = currentPackages[depPath]
     if (snapshot == null) continue
@@ -346,11 +393,27 @@ function walkReverse (
       const importerId = parentGraphNode.nodeId.importerId
       const info = ctx.importerInfoMap.get(importerId) ?? { name: importerId, version: '' }
       const depField = getDepFieldForAlias(edge.alias, ctx.importers[importerId])
-      dependents.push({
+      const dependent: DependentNode = {
         name: info.name,
         version: info.version,
         depField,
-      })
+      }
+
+      if (ctx.includeLinkedWorkspaceImporters && ctx.reverseMap.has(edge.parentSerialized)) {
+        if (ctx.expanded.has(edge.parentSerialized)) {
+          dependent.deduped = true
+        } else {
+          ctx.visited.add(edge.parentSerialized)
+          ctx.expanded.add(edge.parentSerialized)
+          const childDependents = walkReverse(edge.parentSerialized, ctx)
+          ctx.visited.delete(edge.parentSerialized)
+          if (childDependents.length > 0) {
+            dependent.dependents = childDependents
+          }
+        }
+      }
+
+      dependents.push(dependent)
     } else if (parentGraphNode.nodeId.type === 'package') {
       const snapshot = ctx.currentPackages[parentGraphNode.nodeId.depPath]
       if (snapshot == null) continue

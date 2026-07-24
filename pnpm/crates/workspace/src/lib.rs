@@ -29,7 +29,7 @@ pub use project_manifest::{
 };
 pub use projects::{
     FindWorkspaceProjectsError, FindWorkspaceProjectsOpts, Project, find_workspace_projects,
-    find_workspace_projects_no_check,
+    find_workspace_projects_no_check, find_workspace_roots,
 };
 pub use root_finder::{
     BadWorkspaceManifestNameError, FindWorkspaceDirError, find_workspace_dir,

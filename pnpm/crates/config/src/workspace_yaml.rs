@@ -100,6 +100,7 @@ pub struct WorkspaceSettings {
     pub virtual_store_dir_max_length: Option<u64>,
     pub peers_suffix_max_length: Option<u64>,
     pub lockfile: Option<bool>,
+    pub lockfile_dir: Option<String>,
     pub prefer_frozen_lockfile: Option<bool>,
     pub deploy_all_files: Option<bool>,
     pub force_legacy_deploy: Option<bool>,
@@ -890,6 +891,7 @@ impl WorkspaceSettings {
     fn substitute_env_scalars<Sys: EnvVar>(&mut self) {
         substitute_optional_string::<Sys>(&mut self.store_dir);
         substitute_optional_string::<Sys>(&mut self.modules_dir);
+        substitute_optional_string::<Sys>(&mut self.lockfile_dir);
         substitute_optional_string::<Sys>(&mut self.virtual_store_dir);
         substitute_optional_string::<Sys>(&mut self.global_virtual_store_dir);
         substitute_optional_string::<Sys>(&mut self.user_agent);

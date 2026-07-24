@@ -52,6 +52,23 @@ pub(crate) fn build_dependency_graph(
     root_ids: &[TreeNodeId],
     opts: &BuildGraphOptions<'_>,
 ) -> DependencyGraph {
+    build_dependency_graph_impl(root_ids, opts, false, None)
+}
+
+pub(crate) fn build_all_workspace_dependency_graph(
+    root_ids: &[TreeNodeId],
+    opts: &BuildGraphOptions<'_>,
+    authorized_importer_ids: Option<&HashSet<&str>>,
+) -> DependencyGraph {
+    build_dependency_graph_impl(root_ids, opts, true, authorized_importer_ids)
+}
+
+fn build_dependency_graph_impl(
+    root_ids: &[TreeNodeId],
+    opts: &BuildGraphOptions<'_>,
+    include_external_importers: bool,
+    authorized_importer_ids: Option<&HashSet<&str>>,
+) -> DependencyGraph {
     let mut graph = DependencyGraph::default();
     let mut queue: Vec<TreeNodeId> = root_ids.to_vec();
     let mut queue_idx = 0;
@@ -67,7 +84,13 @@ pub(crate) fn build_dependency_graph(
         let edges = match &node_id {
             TreeNodeId::Importer(importer_id) => {
                 match opts.lockfile.importers.get(importer_id.as_str()) {
-                    Some(importer) => importer_edges(importer, importer_id, opts),
+                    Some(importer) => importer_edges(
+                        importer,
+                        importer_id,
+                        opts,
+                        include_external_importers,
+                        authorized_importer_ids,
+                    ),
                     None => Vec::new(),
                 }
             }
@@ -115,6 +138,8 @@ fn importer_edges(
     importer: &ProjectSnapshot,
     importer_id: &str,
     opts: &BuildGraphOptions<'_>,
+    include_external_importers: bool,
+    authorized_importer_ids: Option<&HashSet<&str>>,
 ) -> Vec<GraphEdge> {
     let mut edges = Vec::new();
     let groups: [(bool, Option<&pacquet_lockfile::ResolvedDependencyMap>); 3] = [
@@ -134,6 +159,8 @@ fn importer_edges(
                 link_target.as_deref(),
                 Some(importer_id),
                 opts.lockfile,
+                include_external_importers,
+                authorized_importer_ids,
             );
             if opts.only_projects && !matches!(target, Some(TreeNodeId::Importer(_))) {
                 continue;
@@ -166,8 +193,14 @@ fn package_edges(snapshot: &SnapshotEntry, opts: &BuildGraphOptions<'_>) -> Vec<
             // Links from external packages are not traversed (the
             // TypeScript `getTreeNodeChildId` returns undefined for
             // package parents), so no importer id is passed here.
-            let target =
-                edge_target(dep_path.as_ref(), link_target.as_deref(), None, opts.lockfile);
+            let target = edge_target(
+                dep_path.as_ref(),
+                link_target.as_deref(),
+                None,
+                opts.lockfile,
+                false,
+                None,
+            );
             if opts.only_projects && !matches!(target, Some(TreeNodeId::Importer(_))) {
                 continue;
             }
@@ -192,13 +225,22 @@ fn edge_target(
     link_target: Option<&str>,
     parent_importer_id: Option<&str>,
     lockfile: &Lockfile,
+    include_external_importers: bool,
+    authorized_importer_ids: Option<&HashSet<&str>>,
 ) -> Option<TreeNodeId> {
     if let Some(dep_path) = dep_path {
         return Some(TreeNodeId::Package(dep_path.clone()));
     }
     let link_target = link_target?;
     let parent_importer_id = parent_importer_id?;
-    let importer_id = normalize_importer_path(parent_importer_id, link_target)?;
+    let importer_id = if include_external_importers {
+        normalize_all_workspace_importer_path(parent_importer_id, link_target)?
+    } else {
+        normalize_importer_path(parent_importer_id, link_target)?
+    };
+    if authorized_importer_ids.is_some_and(|ids| !ids.contains(importer_id.as_str())) {
+        return None;
+    }
     lockfile
         .importers
         .contains_key(importer_id.as_str())
@@ -222,4 +264,20 @@ pub(crate) fn normalize_importer_path(base: &str, relative: &str) -> Option<Stri
         }
     }
     if parts.is_empty() { Some(".".to_string()) } else { Some(parts.join("/")) }
+}
+
+fn normalize_all_workspace_importer_path(base: &str, relative: &str) -> Option<String> {
+    let relative = relative.replace('\\', "/");
+    if relative.starts_with('/')
+        || relative.as_bytes().get(1) == Some(&b':')
+        || relative.contains('\0')
+    {
+        return None;
+    }
+
+    let normalized = pacquet_fs::lexical_normalize(
+        &std::path::Path::new(base).join(std::path::Path::new(&relative)),
+    );
+    let importer_id = normalized.to_string_lossy().replace('\\', "/");
+    Some(if importer_id.is_empty() { ".".to_string() } else { importer_id })
 }

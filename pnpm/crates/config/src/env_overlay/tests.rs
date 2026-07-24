@@ -29,6 +29,22 @@ fn empty_env_var_is_treated_as_unset() {
 }
 
 #[test]
+fn lockfile_directory_is_read_from_the_environment() {
+    struct EnvLockfileDir;
+
+    impl EnvVar for EnvLockfileDir {
+        fn var(name: &str) -> Option<String> {
+            (name == "PNPM_CONFIG_LOCKFILE_DIR").then(|| "custom-lockfiles".to_owned())
+        }
+    }
+
+    assert_eq!(
+        WorkspaceSettings::from_pnpm_config_env::<EnvLockfileDir>().lockfile_dir.as_deref(),
+        Some("custom-lockfiles"),
+    );
+}
+
+#[test]
 fn enum_env_var_accepts_bare_identifier() {
     assert_eq!(parse_json_or_string::<NodeLinker>("hoisted"), Some(NodeLinker::Hoisted));
     assert_eq!(parse_json_or_string::<TrustPolicy>("no-downgrade"), Some(TrustPolicy::NoDowngrade));

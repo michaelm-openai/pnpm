@@ -80,6 +80,19 @@ fn why_shows_reverse_tree_for_direct_dep() {
 
     write_manifest(&workspace, &format!(r#"{{ "{PKG}": "100.0.0" }}"#));
     pacquet(&workspace, ["install"]).assert().success();
+    let modules_manifest_path = workspace.join("node_modules/.modules.yaml");
+    let mut modules_manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(&modules_manifest_path).expect("read installed modules manifest"),
+    )
+    .expect("parse installed modules manifest");
+    modules_manifest["virtualStoreDir"] = serde_json::Value::String(".pnpm".to_owned());
+    fs::write(
+        modules_manifest_path,
+        serde_json::to_vec(&modules_manifest).expect("serialize installed modules manifest"),
+    )
+    .expect("write relative virtual store directory");
+    fs::remove_file(workspace.join("pnpm-lock.yaml"))
+        .expect("remove wanted lockfile to verify installed dependency metadata");
 
     let output = pacquet(&workspace, ["why", PKG]).output().expect("run pacquet why");
     assert!(output.status.success(), "why should succeed");
@@ -162,6 +175,357 @@ fn why_lockfile_only_uses_the_configured_virtual_store_directory() {
         .map(Path::new)
         .expect("find the installed package path");
     assert_eq!(actual_package_dir, expected_package_dir);
+}
+
+#[test]
+fn all_workspaces_why_reads_each_wanted_lockfile_without_node_modules() {
+    let (_root, workspace, _anchor) = setup();
+    fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+        .expect("write root workspace manifest");
+    fs::write(
+        workspace.join("package.json"),
+        r#"{ "name": "root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write root package manifest");
+
+    let target = workspace.join("packages/core");
+    fs::create_dir_all(&target).expect("create target package");
+    fs::write(target.join("package.json"), r#"{ "name": "@example/core", "version": "1.0.0" }"#)
+        .expect("write target package manifest");
+    pacquet(&workspace, ["install"]).assert().success();
+
+    let nested = workspace.join("nested");
+    let app = nested.join("apps/app");
+    fs::create_dir_all(&app).expect("create nested workspace application");
+    fs::write(nested.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
+        .expect("write nested workspace manifest");
+    fs::write(
+        nested.join("package.json"),
+        r#"{ "name": "nested-root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write nested root package manifest");
+    fs::write(
+        app.join("package.json"),
+        r#"{
+            "name": "nested-app",
+            "version": "1.0.0",
+            "dependencies": {
+                "@example/core": "file:../../../packages/core"
+            }
+        }"#,
+    )
+    .expect("write nested application package manifest");
+    pacquet(&nested, ["install"]).assert().success();
+
+    let invalid = workspace.join("invalid");
+    fs::create_dir_all(&invalid).expect("create invalid sibling workspace");
+    fs::write(invalid.join("pnpm-workspace.yaml"), "packages: [\n")
+        .expect("write invalid sibling workspace manifest");
+
+    for modules in [workspace.join("node_modules"), nested.join("node_modules")] {
+        if modules.exists() {
+            fs::remove_dir_all(modules).expect("remove installed modules");
+        }
+    }
+
+    let output = pacquet(
+        &workspace,
+        ["--all-workspaces", "why", "@example/core", "--lockfile-only", "--json"],
+    )
+    .output()
+    .expect("run cross-workspace lockfile-only why");
+
+    assert!(output.status.success(), "cross-workspace why should succeed: {output:?}");
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("parse cross-workspace why JSON");
+    let nested_workspace = dunce::canonicalize(&nested).expect("resolve nested workspace path");
+    let nested_entry = entries
+        .iter()
+        .find(|entry| {
+            entry["name"] == "@example/core"
+                && entry["workspace"].as_str() == nested_workspace.to_str()
+        })
+        .unwrap_or_else(|| {
+            panic!("find the target in the nested workspace lockfile: {entries:#?}")
+        });
+    assert!(
+        nested_entry.to_string().contains("nested-app"),
+        "the nested application should be reported as a dependent: {nested_entry}",
+    );
+    let nested_modules = nested_workspace.join("node_modules/.pnpm");
+    assert!(
+        nested_entry["path"]
+            .as_str()
+            .is_some_and(|path| Path::new(path).starts_with(&nested_modules)),
+        "the nested target must use its own virtual store: {nested_entry}",
+    );
+}
+
+#[test]
+fn all_workspaces_why_preserves_overlapping_linked_workspace_importers() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+        .expect("write root workspace manifest");
+    fs::write(
+        workspace.join("package.json"),
+        r#"{ "name": "root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write root package manifest");
+
+    let core = workspace.join("packages/core");
+    let shared = workspace.join("packages/shared");
+    fs::create_dir_all(&core).expect("create shared target");
+    fs::create_dir_all(&shared).expect("create multiply owned importer");
+    fs::write(core.join("package.json"), r#"{ "name": "@example/core", "version": "1.0.0" }"#)
+        .expect("write shared target manifest");
+    fs::write(
+        shared.join("package.json"),
+        r#"{
+          "name": "shared-app",
+          "version": "1.0.0",
+          "dependencies": { "@example/core": "workspace:*" }
+        }"#,
+    )
+    .expect("write multiply owned importer manifest");
+    fs::write(
+        workspace.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n  packages/core: {}\n  packages/shared:\n    dependencies:\n      '@example/core':\n        specifier: workspace:*\n        version: link:../core\n",
+    )
+    .expect("write root wanted lockfile");
+
+    let nested = workspace.join("nested");
+    fs::create_dir_all(&nested).expect("create nested workspace");
+    fs::write(
+        nested.join("pnpm-workspace.yaml"),
+        "packages:\n  - .\n  - ../packages/core\n  - ../packages/shared\n",
+    )
+    .expect("write external nested package patterns");
+    fs::write(
+        nested.join("package.json"),
+        r#"{ "name": "nested-root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write nested root package manifest");
+    fs::write(
+        nested.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  .: {}\n  ../packages/core: {}\n  ../packages/shared:\n    dependencies:\n      '@example/core':\n        specifier: workspace:*\n        version: link:../core\n",
+    )
+    .expect("write nested wanted lockfile");
+
+    let output = pacquet
+        .with_args([
+            "--all-workspaces",
+            "--filter",
+            "...^@example/core",
+            "why",
+            "@example/core",
+            "--lockfile-only",
+            "--json",
+        ])
+        .output()
+        .expect("run multiply owned workspace why");
+    assert!(
+        output.status.success(),
+        "multiply owned workspace why should succeed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("parse multiply owned why JSON");
+    for owner in [&workspace, &nested] {
+        let owner = dunce::canonicalize(owner).expect("canonicalize workspace owner");
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry["name"] == "@example/core" && entry["workspace"].as_str() == owner.to_str()
+            })
+            .unwrap_or_else(|| {
+                panic!("missing reverse tree for {}: {entries:#?}", owner.display())
+            });
+        assert!(
+            entry.to_string().contains("shared-app"),
+            "workspace link should retain its actual importer: {entry}",
+        );
+    }
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_why_reads_nonshared_external_importer_lockfiles() {
+    let CommandTempCwd { pacquet, root, workspace, .. } = CommandTempCwd::init();
+    fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+        .expect("write root workspace manifest");
+    fs::write(
+        workspace.join("package.json"),
+        r#"{ "name": "root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write root manifest");
+
+    let core = workspace.join("packages/core");
+    fs::create_dir_all(&core).expect("create root target");
+    fs::write(core.join("package.json"), r#"{ "name": "@example/core", "version": "1.0.0" }"#)
+        .expect("write target manifest");
+
+    let nested = workspace.join("nested");
+    let app = nested.join("apps/app");
+    fs::create_dir_all(&app).expect("create independently locked nested application");
+    fs::write(nested.join("pnpm-workspace.yaml"), "packages:\n  - apps/*\n")
+        .expect("write nested workspace manifest");
+    fs::write(nested.join(".npmrc"), "shared-workspace-lockfile=false\n")
+        .expect("disable nested shared lockfile");
+    fs::write(
+        nested.join("package.json"),
+        r#"{ "name": "nested-root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write nested workspace root manifest");
+    fs::write(
+        app.join("package.json"),
+        r#"{
+          "name": "independently-locked-app",
+          "version": "1.0.0",
+          "dependencies": { "@example/core": "file:../../../packages/core" }
+        }"#,
+    )
+    .expect("write independently locked importer manifest");
+    fs::write(
+        app.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  .:\n    dependencies:\n      '@example/core':\n        specifier: file:../../../packages/core\n        version: file:../../../packages/core\n\npackages:\n  '@example/core@file:../../../packages/core':\n    resolution: {directory: ../../../packages/core, type: directory}\n\nsnapshots:\n  '@example/core@file:../../../packages/core': {}\n",
+    )
+    .expect("write importer-specific wanted lockfile");
+
+    let output = pacquet
+        .with_args([
+            "--all-workspaces",
+            "--filter",
+            "...^@example/core",
+            "why",
+            "@example/core",
+            "--lockfile-only",
+            "--json",
+        ])
+        .output()
+        .expect("run independently locked cross-workspace why");
+    assert!(
+        output.status.success(),
+        "independently locked cross-workspace why should succeed: {}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let entries: Vec<serde_json::Value> =
+        serde_json::from_slice(&output.stdout).expect("parse independently locked why JSON");
+    let owner = dunce::canonicalize(&nested).expect("canonicalize nested workspace owner");
+    let entry = entries
+        .iter()
+        .find(|entry| {
+            entry["name"] == "@example/core" && entry["workspace"].as_str() == owner.to_str()
+        })
+        .unwrap_or_else(|| panic!("find importer-specific lockfile reverse tree: {entries:#?}"));
+    assert!(
+        entry.to_string().contains("independently-locked-app"),
+        "the external importer's own lockfile should be queried: {entry}",
+    );
+
+    drop(root);
+}
+
+#[test]
+fn all_workspaces_why_reads_explicit_nested_lockfile_directory() {
+    let CommandTempCwd { root, workspace, .. } = CommandTempCwd::init();
+    fs::write(workspace.join("pnpm-workspace.yaml"), "packages:\n  - packages/*\n")
+        .expect("write root workspace manifest");
+    fs::write(
+        workspace.join("package.json"),
+        r#"{ "name": "root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write root manifest");
+
+    let core = workspace.join("packages/core");
+    fs::create_dir_all(&core).expect("create root target");
+    fs::write(core.join("package.json"), r#"{ "name": "@example/core", "version": "1.0.0" }"#)
+        .expect("write target manifest");
+
+    let nested = workspace.join("nested");
+    let app = nested.join("apps/app");
+    let lockfile_dir = nested.join("custom-lockfiles");
+    fs::create_dir_all(&app).expect("create nested application");
+    fs::create_dir_all(&lockfile_dir).expect("create configured nested lockfile directory");
+    fs::write(
+        nested.join("pnpm-workspace.yaml"),
+        "packages:\n  - apps/*\nsharedWorkspaceLockfile: false\nlockfileDir: custom-lockfiles\n",
+    )
+    .expect("write nested workspace settings");
+    fs::write(
+        nested.join("package.json"),
+        r#"{ "name": "nested-root", "version": "1.0.0", "private": true }"#,
+    )
+    .expect("write nested workspace root manifest");
+    fs::write(
+        app.join("package.json"),
+        r#"{
+          "name": "custom-lockfile-app",
+          "version": "1.0.0",
+          "dependencies": { "@example/core": "file:../../../packages/core" }
+        }"#,
+    )
+    .expect("write nested importer manifest");
+    fs::write(
+        lockfile_dir.join("pnpm-lock.yaml"),
+        "lockfileVersion: '9.0'\n\nimporters:\n  ../apps/app:\n    dependencies:\n      '@example/core':\n        specifier: file:../../../packages/core\n        version: file:../../packages/core\n\npackages:\n  '@example/core@file:../../packages/core':\n    resolution: {directory: ../../packages/core, type: directory}\n\nsnapshots:\n  '@example/core@file:../../packages/core': {}\n",
+    )
+    .expect("write explicitly configured wanted lockfile");
+
+    for directory in ["env-lockfiles", "cli-lockfiles"] {
+        let destination = nested.join(directory);
+        fs::create_dir_all(&destination).expect("create override lockfile directory");
+        fs::copy(lockfile_dir.join("pnpm-lock.yaml"), destination.join("pnpm-lock.yaml"))
+            .expect("copy wanted lockfile for configuration override");
+    }
+
+    let owner = dunce::canonicalize(&nested).expect("canonicalize nested workspace owner");
+    for (source, env_override, cli_override) in [
+        ("workspace configuration", None, None),
+        ("environment configuration", Some("env-lockfiles"), None),
+        ("command-line configuration", None, Some("--config.lockfile-dir=cli-lockfiles")),
+    ] {
+        let mut args = vec![
+            "--all-workspaces",
+            "--filter",
+            "...^@example/core",
+            "why",
+            "@example/core",
+            "--lockfile-only",
+            "--json",
+        ];
+        if let Some(cli_override) = cli_override {
+            args.insert(0, cli_override);
+        }
+        let mut command = pacquet(&workspace, args);
+        if let Some(env_override) = env_override {
+            command.env("PNPM_CONFIG_LOCKFILE_DIR", env_override);
+        }
+        let output =
+            command.output().expect("run cross-workspace why with configured nested lockfile");
+        assert!(
+            output.status.success(),
+            "cross-workspace why should read the {source} lockfile: {}",
+            String::from_utf8_lossy(&output.stderr),
+        );
+
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_slice(&output.stdout).expect("parse configured-lockfile why JSON");
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry["name"] == "@example/core" && entry["workspace"].as_str() == owner.to_str()
+            })
+            .unwrap_or_else(|| panic!("find {source} nested lockfile reverse tree: {entries:#?}"));
+        assert!(
+            entry.to_string().contains("custom-lockfile-app"),
+            "the {source} lockfile should retain its nested importer: {entry}",
+        );
+    }
+
+    drop(root);
 }
 
 #[test]

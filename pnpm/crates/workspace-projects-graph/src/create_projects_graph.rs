@@ -73,8 +73,10 @@ where
         projects.iter().map(|project| project.merged_dependencies(opts.ignore_dev_deps)).collect();
 
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
-    for (index, name) in names.iter().enumerate() {
-        if let Some(name) = name {
+    for (index, (name, project)) in names.iter().zip(projects.iter()).enumerate() {
+        if let Some(name) = name
+            && project.is_workspace_member()
+        {
             by_name.entry(name.clone()).or_default().push(index);
         }
     }

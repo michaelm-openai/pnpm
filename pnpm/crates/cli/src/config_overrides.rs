@@ -85,6 +85,7 @@ pub struct ConfigOverrides {
     force_legacy_deploy: Option<bool>,
     inject_workspace_packages: Option<bool>,
     node_linker: Option<NodeLinker>,
+    lockfile_dir: Option<String>,
     shared_workspace_lockfile: Option<bool>,
     verify_deps_before_run: Option<VerifyDepsBeforeRun>,
     https_proxy: Option<String>,
@@ -155,6 +156,10 @@ impl ConfigOverrides {
                 serde_json::from_value(serde_json::Value::String(value.to_string())).ok();
             return;
         }
+        if key == "lockfile-dir" {
+            self.lockfile_dir = Some(value.to_string());
+            return;
+        }
         if key == "shared-workspace-lockfile" {
             self.shared_workspace_lockfile = parse_bool(value);
             return;
@@ -196,8 +201,16 @@ impl ConfigOverrides {
         if let Some(value) = self.node_linker {
             config.node_linker = value;
         }
+        if let Some(value) = &self.lockfile_dir {
+            config
+                .explicit_settings
+                .insert("lockfileDir".to_string(), serde_json::Value::String(value.clone()));
+        }
         if let Some(value) = self.shared_workspace_lockfile {
             config.shared_workspace_lockfile = value;
+            config
+                .explicit_settings
+                .insert("sharedWorkspaceLockfile".to_string(), serde_json::Value::Bool(value));
         }
         // The `pnpm_config_verify_deps_before_run` env var outranks even
         // the CLI for this one key (pnpm's config reader applies it after

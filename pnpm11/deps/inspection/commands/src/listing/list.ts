@@ -92,12 +92,15 @@ export type ListCommandOptions = Pick<Config,
 | 'modulesDir'
 | 'virtualStoreDir'
 | 'virtualStoreDirMaxLength'
+| 'workspaceDir'
 > & Pick<ConfigContext,
 | 'allProjects'
 | 'finders'
 | 'selectedProjectsGraph'
+| 'workspaceProjectContexts'
 > & Partial<Pick<ConfigContext, 'cliOptions'>> & {
   alwaysPrintRootPackage?: boolean
+  allWorkspaces?: boolean
   depth?: number
   excludePeers?: boolean
   json?: boolean
@@ -185,11 +188,13 @@ export async function render (
     include: IncludedDependencies
     lockfileDir: string
     checkWantedLockfileOnly?: boolean
+    allowedWorkspaceProjectDirs?: readonly string[]
     long?: boolean
     json?: boolean
     onlyProjects?: boolean
     parseable?: boolean
     modulesDir?: string
+    virtualStoreDir?: string
     virtualStoreDirMaxLength: number
     finders?: Record<string, Finder>
     findBy?: string[]
@@ -203,12 +208,14 @@ export async function render (
     include: opts.include,
     lockfileDir: opts.lockfileDir,
     checkWantedLockfileOnly: opts.checkWantedLockfileOnly,
+    allowedWorkspaceProjectDirs: opts.allowedWorkspaceProjectDirs,
     long: opts.long,
     onlyProjects: opts.onlyProjects,
     reportAs: determineReportAs(opts),
     showExtraneous: false,
     showSummary: true,
     modulesDir: opts.modulesDir,
+    virtualStoreDir: opts.virtualStoreDir,
     virtualStoreDirMaxLength: opts.virtualStoreDirMaxLength,
     finders,
   }

@@ -33,6 +33,7 @@ export function buildDependencyGraph (
       optionalDependencies?: boolean
     }
     lockfileDir: string
+    skipUnauthorizedLinkedImporters?: boolean
     onlyProjects?: boolean
   }
 ): DependencyGraph {
@@ -89,6 +90,12 @@ export function buildDependencyGraph (
           lockfileDir: opts.lockfileDir,
           importers: opts.importers,
         })
+        if (opts.skipUnauthorizedLinkedImporters &&
+          nodeId.type === 'importer' &&
+          ref.startsWith('link:') &&
+          targetNodeId == null) {
+          continue
+        }
         // When onlyProjects is true, only follow edges to workspace importers
         if (opts.onlyProjects && targetNodeId?.type !== 'importer') {
           continue
