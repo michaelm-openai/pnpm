@@ -195,7 +195,7 @@ fn patched_dependencies_block_round_trips_and_renders_in_order() {
     let original: Lockfile = serde_saphyr::from_str(PATCHED_YAML).expect("parse fixture lockfile");
     let patched = original.patched_dependencies.as_ref().expect("patchedDependencies parsed");
     assert_eq!(
-        patched.get("graceful-fs@4.2.11").map(String::as_str),
+        patched.get("graceful-fs@4.2.11").map(crate::PatchedDependency::hash),
         Some("68ebc232025360cb3dcd3081f4067f4e9fc022ab6b6f71a3230e86c7a5b337d1"),
     );
 
@@ -204,6 +204,116 @@ fn patched_dependencies_block_round_trips_and_renders_in_order() {
     original.save_to_path(&path).expect("save lockfile");
     let saved = std::fs::read_to_string(&path).expect("read saved lockfile");
     assert_eq!(saved, format!("{PATCHED_YAML}\n"));
+}
+
+#[test]
+fn hash_only_patched_dependency_record_normalizes_on_save() {
+    const PATCHED_YAML: &str = text_block! {
+        "lockfileVersion: '9.0'"
+        ""
+        "settings:"
+        "  autoInstallPeers: true"
+        "  excludeLinksFromLockfile: false"
+        ""
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2:"
+        "    hash: abc123"
+        ""
+        "importers:"
+        ""
+        "  .: {}"
+    };
+    const NORMALIZED_YAML: &str = text_block! {
+        "lockfileVersion: '9.0'"
+        ""
+        "settings:"
+        "  autoInstallPeers: true"
+        "  excludeLinksFromLockfile: false"
+        ""
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2: abc123"
+        ""
+        "importers:"
+        ""
+        "  .: {}"
+    };
+
+    let original: Lockfile =
+        serde_saphyr::from_str(PATCHED_YAML).expect("parse patch record without a path");
+    let patch = original
+        .patched_dependencies
+        .as_ref()
+        .and_then(|patches| patches.get("drizzle-orm@0.45.2"))
+        .expect("hash-only patch record present");
+    assert_eq!(patch.hash(), "abc123");
+    assert_eq!(patch.path(), None);
+
+    let tmp = tempdir().expect("create tempdir");
+    let path = tmp.path().join("pnpm-lock.yaml");
+    original.save_to_path(&path).expect("save lockfile");
+    let saved = std::fs::read_to_string(&path).expect("read saved lockfile");
+    assert_eq!(saved, format!("{NORMALIZED_YAML}\n"));
+    assert_eq!(
+        serde_saphyr::from_str::<Lockfile>(&saved).expect("reparse saved lockfile"),
+        original,
+    );
+}
+
+#[test]
+fn object_and_scalar_patched_dependencies_normalize_on_save_in_order() {
+    const PATCHED_YAML: &str = text_block! {
+        "lockfileVersion: '9.0'"
+        ""
+        "settings:"
+        "  autoInstallPeers: true"
+        "  excludeLinksFromLockfile: false"
+        ""
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2:"
+        "    hash: c330e96294426117a2a70d5daf2f7895794371b68173de237d674aebd2c0b9d9"
+        "    path: patches/drizzle-orm@0.45.2.patch"
+        "  graceful-fs@4.2.11: 68ebc232025360cb3dcd3081f4067f4e9fc022ab6b6f71a3230e86c7a5b337d1"
+        ""
+        "importers:"
+        ""
+        "  .: {}"
+    };
+    const NORMALIZED_YAML: &str = text_block! {
+        "lockfileVersion: '9.0'"
+        ""
+        "settings:"
+        "  autoInstallPeers: true"
+        "  excludeLinksFromLockfile: false"
+        ""
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2: c330e96294426117a2a70d5daf2f7895794371b68173de237d674aebd2c0b9d9"
+        "  graceful-fs@4.2.11: 68ebc232025360cb3dcd3081f4067f4e9fc022ab6b6f71a3230e86c7a5b337d1"
+        ""
+        "importers:"
+        ""
+        "  .: {}"
+    };
+
+    let original: Lockfile =
+        serde_saphyr::from_str(PATCHED_YAML).expect("parse object and scalar patched dependencies");
+    let patched = original.patched_dependencies.as_ref().expect("patched dependencies parsed");
+    let object = patched.get("drizzle-orm@0.45.2").expect("object patch present");
+    assert_eq!(object.hash(), "c330e96294426117a2a70d5daf2f7895794371b68173de237d674aebd2c0b9d9");
+    assert_eq!(object.path(), Some("patches/drizzle-orm@0.45.2.patch"));
+    assert_eq!(
+        patched.get("graceful-fs@4.2.11").map(crate::PatchedDependency::hash),
+        Some("68ebc232025360cb3dcd3081f4067f4e9fc022ab6b6f71a3230e86c7a5b337d1"),
+    );
+
+    let tmp = tempdir().expect("create tempdir");
+    let path = tmp.path().join("pnpm-lock.yaml");
+    original.save_to_path(&path).expect("save lockfile");
+    let saved = std::fs::read_to_string(&path).expect("read saved lockfile");
+    assert_eq!(saved, format!("{NORMALIZED_YAML}\n"));
+    assert_eq!(
+        serde_saphyr::from_str::<Lockfile>(&saved).expect("reparse saved lockfile"),
+        original,
+    );
 }
 
 #[test]

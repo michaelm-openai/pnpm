@@ -1,4 +1,4 @@
-import { writeFile } from 'node:fs/promises'
+import { readFile, writeFile } from 'node:fs/promises'
 import path from 'node:path'
 
 import { expect, jest, test } from '@jest/globals'
@@ -48,6 +48,43 @@ test('readWantedLockfile()', async () => {
       wantedVersions: ['3'],
     })
   ).rejects.toMatchObject({ code: 'ERR_PNPM_LOCKFILE_BREAKING_CHANGE' })
+})
+
+test('legacy patched dependency records normalize to hashes when read and rewritten', async () => {
+  const projectPath = temporaryDirectory()
+  const lockfilePath = path.join(projectPath, 'pnpm-lock.yaml')
+  await writeFile(lockfilePath, [
+    "lockfileVersion: '9.0'",
+    '',
+    'patchedDependencies:',
+    '  path-patch@1.0.0:',
+    '    hash: path-hash',
+    '    path: patches/path-patch.patch',
+    '  hash-patch@1.0.0:',
+    '    hash: legacy-hash',
+    '  scalar-patch@1.0.0: scalar-hash',
+    '',
+    'importers:',
+    '  .: {}',
+    '',
+  ].join('\n'))
+
+  const expected = {
+    'path-patch@1.0.0': 'path-hash',
+    'hash-patch@1.0.0': 'legacy-hash',
+    'scalar-patch@1.0.0': 'scalar-hash',
+  }
+  const lockfile = await readWantedLockfile(projectPath, { ignoreIncompatible: false })
+  expect(lockfile?.patchedDependencies).toStrictEqual(expected)
+  if (lockfile == null) {
+    throw new Error('Expected the legacy patched lockfile to be readable')
+  }
+
+  await writeWantedLockfile(projectPath, lockfile)
+
+  expect(yaml.load(await readFile(lockfilePath, 'utf8'))).toMatchObject({
+    patchedDependencies: expected,
+  })
 })
 
 test('readWantedLockfile() does not include lockfile content in parse errors', async () => {

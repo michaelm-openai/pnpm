@@ -373,7 +373,7 @@ fn patched_dependencies_flow_into_lockfile_and_empty_is_omitted() {
             .patched_dependencies
             .as_ref()
             .and_then(|map| map.get("graceful-fs@4.2.11"))
-            .map(String::as_str),
+            .map(pacquet_lockfile::PatchedDependency::hash),
         Some("68ebc232025360cb3dcd3081f4067f4e9fc022ab6b6f71a3230e86c7a5b337d1"),
     );
 

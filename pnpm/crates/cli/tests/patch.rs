@@ -320,7 +320,7 @@ fn assert_patch_install_scenario(patch_key: &str, patch_file_name: &str, extra_y
     let lockfile = read_wanted_lockfile(&workspace);
     assert_eq!(
         lockfile.patched_dependencies,
-        Some(std::iter::once((patch_key.to_string(), patch_hash.clone())).collect()),
+        Some(std::iter::once((patch_key.to_string(), patch_hash.clone().into())).collect()),
     );
     let patched_snapshot = format!("is-positive@1.0.0(patch_hash={patch_hash})");
     let snapshots = snapshot_keys(&lockfile);

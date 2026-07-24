@@ -125,7 +125,7 @@ fn lockfile_with_top_level(marker: &str, minor: u16) -> Lockfile {
         ignored_optional_dependencies: Some(vec![format!("{marker}-ignored")]),
         patched_dependencies: Some(BTreeMap::from([(
             "patched@1.0.0".to_string(),
-            format!("{marker}-patch"),
+            format!("{marker}-patch").into(),
         )])),
         importers: HashMap::new(),
         packages: None,
@@ -910,6 +910,73 @@ fn merge_filtered_wanted_lockfile_refreshes_all_importers_when_global_inputs_cha
     assert_eq!(merged.pnpmfile_checksum, expected_pnpmfile_checksum);
     assert_eq!(merged.ignored_optional_dependencies, expected_ignored_optional_dependencies);
     assert_eq!(merged.patched_dependencies, expected_patched_dependencies);
+}
+
+#[test]
+fn merge_filtered_wanted_lockfile_preserves_importers_when_patch_representations_differ() {
+    let selected_id = "packages/selected".to_string();
+    let retained_id = "packages/retained".to_string();
+    let prior_retained = ProjectSnapshot {
+        dependencies: Some(importer_map(&[("retained-old", "1.0.0")])),
+        ..Default::default()
+    };
+    let mut previous = lockfile_with_top_level("same", 0);
+    previous.patched_dependencies = Some(BTreeMap::from([(
+        "patched@1.0.0".to_string(),
+        pacquet_lockfile::PatchedDependency::Patch {
+            hash: "same-patch".to_string(),
+            path: Some("patches/patched@1.0.0.patch".to_string()),
+        },
+    )]));
+    previous.importers = HashMap::from([
+        (
+            selected_id.clone(),
+            ProjectSnapshot {
+                dependencies: Some(importer_map(&[("selected-old", "1.0.0")])),
+                ..Default::default()
+            },
+        ),
+        (retained_id.clone(), prior_retained.clone()),
+    ]);
+    previous.snapshots = Some(HashMap::from([
+        (key("selected-old", "1.0.0"), SnapshotEntry::default()),
+        (key("retained-old", "1.0.0"), SnapshotEntry::default()),
+    ]));
+
+    let fresh_selected = ProjectSnapshot {
+        dependencies: Some(importer_map(&[("selected-new", "2.0.0")])),
+        ..Default::default()
+    };
+    let mut fresh = lockfile_with_top_level("same", 0);
+    fresh.importers = HashMap::from([
+        (selected_id.clone(), fresh_selected.clone()),
+        (
+            retained_id.clone(),
+            ProjectSnapshot {
+                dependencies: Some(importer_map(&[("retained-fresh", "2.0.0")])),
+                ..Default::default()
+            },
+        ),
+    ]);
+    fresh.snapshots = Some(HashMap::from([
+        (key("selected-new", "2.0.0"), SnapshotEntry::default()),
+        (key("retained-fresh", "2.0.0"), SnapshotEntry::default()),
+    ]));
+
+    let merged = super::merge_filtered_wanted_lockfile(
+        Some(&previous),
+        fresh,
+        &HashSet::from([selected_id.clone(), retained_id.clone()]),
+        &HashSet::from([selected_id.clone()]),
+        Path::new("/workspace"),
+    )
+    .expect("equivalent patch hashes must preserve unselected importers");
+
+    assert_eq!(merged.importers.get(&selected_id), Some(&fresh_selected));
+    assert_eq!(merged.importers.get(&retained_id), Some(&prior_retained));
+    let snapshots = merged.snapshots.as_ref().expect("merged snapshots");
+    assert!(snapshots.contains_key(&key("retained-old", "1.0.0")));
+    assert!(!snapshots.contains_key(&key("retained-fresh", "2.0.0")));
 }
 
 #[test]

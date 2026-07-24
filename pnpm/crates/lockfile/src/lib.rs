@@ -6,6 +6,7 @@ mod lazy_lockfile;
 mod load_lockfile;
 mod lockfile_version;
 mod package_metadata;
+mod patched_dependency;
 mod pkg_id_with_patch_hash;
 mod pkg_name;
 mod pkg_name_suffix;
@@ -30,6 +31,7 @@ pub use lazy_lockfile::*;
 pub use load_lockfile::*;
 pub use lockfile_version::*;
 pub use package_metadata::*;
+pub use patched_dependency::*;
 pub use pkg_id_with_patch_hash::*;
 pub use pkg_name::*;
 pub use pkg_name_suffix::*;
@@ -141,15 +143,12 @@ pub struct Lockfile {
     pub ignored_optional_dependencies: Option<Vec<String>>,
 
     /// `patchedDependencies` recorded by the install that wrote this
-    /// lockfile: each configured `patchedDependencies` key (e.g.
-    /// `graceful-fs@4.2.11`) mapped to the SHA-256 hex digest of its
-    /// patch file. Top-level in the v9 wire shape, sitting between
-    /// `pnpmfileChecksum` and `importers` in the root-key order.
-    /// A [`BTreeMap`] so the entries serialize sorted by key.
+    /// lockfile. Entries accept either a scalar patch hash or pnpm's
+    /// `{ hash, path }` representation and serialize as hashes sorted by key.
     ///
     /// [`BTreeMap`]: std::collections::BTreeMap
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub patched_dependencies: Option<std::collections::BTreeMap<String, String>>,
+    pub patched_dependencies: Option<std::collections::BTreeMap<String, PatchedDependency>>,
 
     #[serde(
         default,

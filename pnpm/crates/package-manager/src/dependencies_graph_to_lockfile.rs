@@ -185,7 +185,9 @@ pub fn dependencies_graph_to_lockfile(
         pnpmfile_checksum,
         ignored_optional_dependencies: ignored_optional_dependencies
             .filter(|list| !list.is_empty()),
-        patched_dependencies: patched_dependencies.filter(|map| !map.is_empty()),
+        patched_dependencies: patched_dependencies
+            .filter(|map| !map.is_empty())
+            .map(|patches| patches.into_iter().map(|(key, hash)| (key, hash.into())).collect()),
         importers,
         packages: (!packages.is_empty()).then_some(packages),
         snapshots: (!snapshots.is_empty()).then_some(snapshots),

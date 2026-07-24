@@ -2202,6 +2202,30 @@ fn returns_skipped_when_current_lockfile_is_empty_for_non_empty_wanted_lockfile(
     );
 }
 
+#[test]
+fn equivalent_patch_representations_do_not_invalidate_current_lockfile() {
+    let (dir, config) = setup_content_check_project();
+    let current = FOO_LOCKFILE.replacen(
+        "\n\nimporters:",
+        "\n\npatchedDependencies:\n  foo@1.0.0: same-patch\n\nimporters:",
+        1,
+    );
+    let wanted = FOO_LOCKFILE.replacen(
+        "\n\nimporters:",
+        "\n\npatchedDependencies:\n  foo@1.0.0:\n    hash: same-patch\n    path: patches/foo.patch\n\nimporters:",
+        1,
+    );
+    fs::write(config.virtual_store_dir.join(Lockfile::CURRENT_FILE_NAME), current)
+        .expect("write scalar-patch current lockfile");
+    fs::write(dir.path().join(Lockfile::FILE_NAME), wanted)
+        .expect("write path-bearing wanted lockfile");
+    let wanted = Lockfile::load_wanted_from_dir(dir.path())
+        .expect("parse wanted lockfile")
+        .expect("wanted lockfile exists");
+
+    assert!(super::assert_wanted_lockfile_equals_current(&wanted, config).is_ok());
+}
+
 /// A manifest rewrite that leaves the dependency fields intact — the
 /// shape `touch package.json` / `npm pkg set/delete` produce — must
 /// still short-circuit because the wanted lockfile remains up to date.

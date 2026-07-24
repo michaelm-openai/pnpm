@@ -1188,6 +1188,68 @@ fn check_settings_passes_when_patched_dependencies_match() {
     );
 }
 
+#[test]
+fn check_settings_passes_when_object_patched_dependency_hash_matches() {
+    let lockfile: Lockfile = serde_saphyr::from_str(text_block! {
+        "lockfileVersion: '9.0'"
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2:"
+        "    hash: abc123"
+        "    path: patches/drizzle-orm@0.45.2.patch"
+    })
+    .expect("parse lockfile with object patched dependency");
+    let config = std::collections::BTreeMap::from([(
+        "drizzle-orm@0.45.2".to_string(),
+        "abc123".to_string(),
+    )]);
+
+    assert!(
+        check_lockfile_settings(
+            &lockfile,
+            None,
+            None,
+            None,
+            Some(&config),
+            false,
+            crate::DEFAULT_PEERS_SUFFIX_MAX_LENGTH,
+        )
+        .is_ok(),
+    );
+}
+
+#[test]
+fn check_settings_returns_drift_when_object_patch_hash_changes() {
+    let lockfile: Lockfile = serde_saphyr::from_str(text_block! {
+        "lockfileVersion: '9.0'"
+        "patchedDependencies:"
+        "  drizzle-orm@0.45.2:"
+        "    hash: oldhash"
+        "    path: patches/drizzle-orm@0.45.2.patch"
+    })
+    .expect("parse lockfile with object patched dependency");
+    let config = std::collections::BTreeMap::from([(
+        "drizzle-orm@0.45.2".to_string(),
+        "newhash".to_string(),
+    )]);
+
+    let error = check_lockfile_settings(
+        &lockfile,
+        None,
+        None,
+        None,
+        Some(&config),
+        false,
+        crate::DEFAULT_PEERS_SUFFIX_MAX_LENGTH,
+    )
+    .expect_err("changed object patch hash must surface drift");
+    let StalenessReason::PatchedDependenciesChanged { lockfile, config } = error else {
+        panic!("expected PatchedDependenciesChanged, got {error:?}");
+    };
+
+    assert_eq!(lockfile.get("drizzle-orm@0.45.2").map(String::as_str), Some("oldhash"));
+    assert_eq!(config.get("drizzle-orm@0.45.2").map(String::as_str), Some("newhash"));
+}
+
 /// A changed patch-file hash (e.g. the user edited the patch) surfaces
 /// as `PatchedDependenciesChanged` so the frozen install is rejected
 /// rather than silently materializing against a stale `(patch_hash=...)`.

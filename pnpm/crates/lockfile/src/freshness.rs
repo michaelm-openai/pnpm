@@ -331,11 +331,26 @@ pub fn check_lockfile_settings_with_catalogs(
     // invalidates a lockfile whose `(patch_hash=...)` depPath suffixes
     // would otherwise go stale.
     let empty_patches: BTreeMap<String, String> = BTreeMap::new();
-    let lockfile_patches = lockfile.patched_dependencies.as_ref().unwrap_or(&empty_patches);
     let config_patches = patched_dependencies.unwrap_or(&empty_patches);
-    if lockfile_patches != config_patches {
+    let patches_match = lockfile.patched_dependencies.as_ref().map_or_else(
+        || config_patches.is_empty(),
+        |lockfile_patches| {
+            lockfile_patches.len() == config_patches.len()
+                && lockfile_patches.iter().all(|(key, patch)| {
+                    config_patches.get(key).is_some_and(|hash| hash == patch.hash())
+                })
+        },
+    );
+    if !patches_match {
+        let lockfile_patches = lockfile
+            .patched_dependencies
+            .as_ref()
+            .map(|patches| {
+                patches.iter().map(|(key, patch)| (key.clone(), patch.hash().to_owned())).collect()
+            })
+            .unwrap_or_default();
         return Err(StalenessReason::PatchedDependenciesChanged {
-            lockfile: lockfile_patches.clone(),
+            lockfile: lockfile_patches,
             config: config_patches.clone(),
         });
     }
