@@ -4,6 +4,7 @@ use crate::{
 };
 use pacquet_diagnostics::miette::Diagnostic;
 use pretty_assertions::assert_eq;
+use std::fmt::Write as _;
 use tempfile::tempdir;
 use text_block_macros::text_block;
 
@@ -95,6 +96,42 @@ fn env_only_lockfile_loads_as_none() {
     let result = Lockfile::load_current_from_virtual_store_dir(&virtual_store_dir)
         .expect("env-only lockfile should not error");
     assert!(result.is_none(), "expected None for env-only lockfile, got: {result:?}");
+}
+
+#[test]
+fn loads_workspace_lockfiles_larger_than_the_default_yaml_node_budget() {
+    let dir = tempdir().expect("create workspace directory");
+    let mut content = String::from("lockfileVersion: '9.0'\nimporters: {}\nunusedMetadata:\n");
+
+    for index in 0..130_000 {
+        writeln!(&mut content, "  entry-{index}: {index}").expect("append lockfile metadata");
+    }
+
+    std::fs::write(dir.path().join(Lockfile::FILE_NAME), content)
+        .expect("write large workspace lockfile");
+
+    let lockfile = Lockfile::load_wanted_from_dir(dir.path())
+        .expect("load workspace lockfile exceeding the default YAML node budget");
+
+    assert!(lockfile.is_some(), "large valid workspace lockfile should be present");
+}
+
+#[test]
+fn loads_workspace_lockfiles_larger_than_the_default_yaml_scalar_budget() {
+    const DEFAULT_SCALAR_BUDGET: usize = 64 * 1024 * 1024;
+
+    let dir = tempdir().expect("create workspace directory");
+    let mut content = String::with_capacity(DEFAULT_SCALAR_BUDGET + 128);
+    content.push_str("lockfileVersion: '9.0'\nimporters: {}\nunusedMetadata: ");
+    content.extend(std::iter::repeat_n('x', DEFAULT_SCALAR_BUDGET + 1));
+    content.push('\n');
+    std::fs::write(dir.path().join(Lockfile::FILE_NAME), content)
+        .expect("write workspace lockfile exceeding the default scalar budget");
+
+    let lockfile = Lockfile::load_wanted_from_dir(dir.path())
+        .expect("load workspace lockfile exceeding the default YAML scalar budget");
+
+    assert!(lockfile.is_some(), "large valid workspace lockfile should be present");
 }
 
 #[test]

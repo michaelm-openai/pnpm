@@ -112,7 +112,14 @@ impl Lockfile {
         if main.trim().is_empty() {
             return Ok(None);
         }
-        serde_saphyr::from_str::<Self>(main)
+        let options = serde_saphyr::options! {
+            budget: serde_saphyr::budget! {
+                max_nodes: main.len().max(250_000),
+                max_events: main.len().saturating_mul(2).max(1_000_000),
+                max_total_scalar_bytes: main.len().max(64 * 1024 * 1024),
+            },
+        };
+        serde_saphyr::from_str_with_options::<Self>(main, options)
             .map(|mut lockfile| {
                 lockfile.reconstruct_missing_directory_resolutions();
                 Some(lockfile)
