@@ -24,7 +24,17 @@ export interface FindPackagesOptions {
 export async function findPackages (root: string, opts?: FindPackagesOptions): Promise<Project[]> {
   opts = opts ?? {}
   const globOpts = { ...opts, cwd: root, expandDirectories: false }
-  globOpts.ignore = opts.ignore ?? DEFAULT_IGNORE
+  const ignore = opts.ignore ?? DEFAULT_IGNORE
+  const parentPrefixes = new Set<string>()
+  for (const pattern of opts.patterns ?? []) {
+    const parentPrefix = path.posix.normalize(pattern).match(/^((?:\.\.\/)+)/)?.[1]
+    if (parentPrefix != null) {
+      parentPrefixes.add(parentPrefix)
+    }
+  }
+  globOpts.ignore = parentPrefixes.size === 0
+    ? ignore
+    : [...ignore, ...Array.from(parentPrefixes).flatMap(prefix => ignore.map(pattern => `${prefix}${pattern}`))]
   const patterns = normalizePatterns(opts.patterns ?? ['.', '**'])
   delete globOpts.patterns
   const paths: string[] = await glob(patterns, globOpts)
